@@ -1,0 +1,36 @@
+# @neknaj/ncg2dlut-rs
+
+NCG2DLUT のイベント駆動シミュレータをブラウザーで実行するための試作。Rust の [hand-cpu](https://github.com/neknaj/ncg22ncg2dlut/tree/90c7802509915cab5f96d5ecfcba9d833e2df178/hand/src) から `grid.rs`、`grid/events.rs`、`grid/kernels.rs` を収録した。MIT License、著作権者は neknaj。
+
+## ビルドとローカル配布
+
+Rust の `wasm32-unknown-unknown` ターゲット、wasm-bindgen-cli 0.2.129、Node.js を使用する。
+
+```sh
+npm test
+npm pack
+```
+
+利用側で `npm install ./neknaj-ncg2dlut-rs-0.1.0.tgz` を実行する。Vite の例を示す。
+
+```ts
+import init, { EventCircuit } from "@neknaj/ncg2dlut-rs";
+await init();
+const wire = 0x2222222200000000n;
+const sim = new EventCircuit(2, 1, new BigUint64Array([wire, wire]));
+try {
+  sim.setInput(8, 1, true);
+  sim.stepN(2);
+  console.log(sim.tick, sim.getState(2, 1)); // 2n, 2
+} finally {
+  sim.free();
+}
+```
+
+LUT は外周を含めず行優先で渡す。初期出力は全セル LOW。方向は上・右・下・左の順に 1、2、4、8。境界入力の位置とセル座標は 1 起点である。入力は次の変更まで保持する。更新回数は非負の u32 で指定する。
+
+`getState(x, y)` は指定セルの4方向出力を返す。`snapshot()` は全セルの出力を1セル1バイトの `Uint8Array` として行優先で返す。全体の走査を要するため、描画時に呼び出す。連続実行には `stepN` を用いる。途中の値を記録する場合は1 tick ごとに観測する。
+
+## 適用範囲
+
+回路構築時に配線を解析する。LUT を変更するときは再構築し、初期状態から開始する。長い配線や閉路では解析時間が増大する。回路の規模や信号の変化頻度に応じて、初期化時間、更新時間、観測時間を個別に計測する。CPU 固有の主記憶、レジスタファイル、UART のモデルはホスト側で実装する。
