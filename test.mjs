@@ -5,6 +5,7 @@ import init, {EventCircuit} from "./dist/events.js";
 await init({module_or_path: await readFile(new URL("./dist/events_bg.wasm", import.meta.url))});
 
 test("bounds and input masks", () => {
+  assert.throws(() => new EventCircuit(8193,1,new BigUint64Array(8193)));
   assert.throws(() => new EventCircuit(0,1,new BigUint64Array()));
   assert.throws(() => new EventCircuit(2,1,new BigUint64Array(1)));
   const grid = new EventCircuit(1,1,new BigUint64Array([0xfedcba9876543210n]));
@@ -30,15 +31,16 @@ test("a closed bidirectional wire loop remains LOW", () => {
   grid.free();
 });
 
-test("each tick on mixed LUTs, long wires and simultaneous inputs", () => {
+for (const [w,h,ticks] of [[131,4,320],[257,256,32]]) {
+test(`each tick on mixed LUTs, long wires and simultaneous inputs (${w}x${h})`, () => {
   let seed = 1234;
   const next = () => seed = (Math.imul(seed,1664525) + 1013904223) >>> 0;
-  const w = 131, h = 4;
   const luts = BigUint64Array.from({length:w*h},(_,i) =>
     i<w ? 0x2222222200000000n : (BigInt(next()) << 32n) | BigInt(next()));
   const grid = new EventCircuit(w,h,luts);
   let states = new Uint8Array(luts.length);
-  for (let t=0;t<320;t++) {
+  const frame = states.slice();
+  for (let t=0;t<ticks;t++) {
     const bits = next() >>> 24;
     for (const dir of [1,2,4,8]) {
       for (let i=1;i<=((dir & 5) ? w : h);i++) grid.setInput(dir,i,!!(bits & dir));
@@ -53,7 +55,30 @@ test("each tick on mixed LUTs, long wires and simultaneous inputs", () => {
     });
     grid.stepN(1);
     assert.deepEqual(grid.snapshot(), states, "tick " + (t+1));
+    const changes = grid.takeChanges();
+    if (changes) for (const c of changes) frame[c >>> 4] = c & 15;
+    else frame.set(grid.snapshot());
+    assert.deepEqual(frame, states);
   }
-  assert.equal(grid.tick,320n);
+  assert.equal(grid.tick,BigInt(ticks));
+  grid.free();
+});
+}
+
+test("frontier deduplicates toggles and preserves wire delays across rows", () => {
+  const w=8192, h=9;
+  const luts = new BigUint64Array(w*h).fill(0x2222222200000000n);
+  const grid = new EventCircuit(w,h,luts);
+  grid.setInput(8,1,true);
+  grid.stepN(1);
+  grid.setInput(8,1,false);
+  grid.stepN(w-1);
+  assert.equal(grid.getState(w,1),2);
+  assert.equal(grid.getState(1,2),0);
+  assert.equal(grid.takeChanges().length,w);
+  grid.stepN(1);
+  assert.deepEqual(grid.takeChanges(), Uint32Array.of((w-1)<<4));
+  assert.equal(grid.getState(1,2),0);
+  assert.equal(grid.takeChanges().length,0);
   grid.free();
 });

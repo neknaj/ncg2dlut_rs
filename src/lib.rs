@@ -1,12 +1,19 @@
 //! Browser adapter for the hand-cpu event engine.
+mod frontier;
 #[allow(dead_code)]
 mod grid;
+use frontier::Frontier;
 use grid::{Cell, DIRS, E, Grid, N, S, Sim, W, events::Events};
 use wasm_bindgen::prelude::*;
 
+enum Engine {
+    Wires(Box<Events>),
+    Cells(Frontier),
+}
+
 #[wasm_bindgen]
 pub struct EventCircuit {
-    sim: Events,
+    sim: Engine,
     width: u32,
     height: u32,
     ticks: u64,
@@ -16,13 +23,20 @@ pub struct EventCircuit {
 impl EventCircuit {
     /// Row-major LUTs without ghost cells. Initial state is LOW.
     #[wasm_bindgen(constructor)]
-    pub fn new(width: u32, height: u32, luts: &[u64]) -> Result<EventCircuit, String> {
-        if !(1..=4096).contains(&width)
-            || !(1..=4096).contains(&height)
-            || width * height > 1_048_576
+    pub fn new(width: u32, height: u32, luts: Box<[u64]>) -> Result<EventCircuit, String> {
+        if !(1..=8192).contains(&width)
+            || !(1..=8192).contains(&height)
             || luts.len() != (width * height) as usize
         {
             return Err("invalid grid dimensions or LUT count".into());
+        }
+        if luts.len() > 65_536 {
+            return Ok(Self {
+                sim: Engine::Cells(Frontier::new(width as usize, luts)),
+                width,
+                height,
+                ticks: 0,
+            });
         }
         let mut g = Grid::new();
         for (i, &lut) in luts.iter().enumerate() {
@@ -42,7 +56,7 @@ impl EventCircuit {
         let sim = Sim::new(&g, 1, 1, width as usize, height as usize);
         drop(g);
         Ok(Self {
-            sim: Events::new(sim),
+            sim: Engine::Wires(Box::new(Events::new(sim))),
             width,
             height,
             ticks: 0,
@@ -61,7 +75,10 @@ impl EventCircuit {
             _ => return Err("invalid direction".into()),
         };
         self.check(x, y)?;
-        self.sim.set_input((x as i32, y as i32), d, high);
+        match &mut self.sim {
+            Engine::Wires(sim) => sim.set_input((x as i32, y as i32), d, high),
+            Engine::Cells(sim) => sim.set_input(x as usize, y as usize, d, high),
+        }
         Ok(())
     }
 
@@ -76,8 +93,17 @@ impl EventCircuit {
             return Err("tick count must be a nonnegative u32".into());
         }
         let count = count as u32;
-        for _ in 0..count {
-            self.sim.step();
+        match &mut self.sim {
+            Engine::Wires(sim) => {
+                for _ in 0..count {
+                    sim.step();
+                }
+            }
+            Engine::Cells(sim) => {
+                for _ in 0..count {
+                    sim.step();
+                }
+            }
         }
         self.ticks += u64::from(count);
         Ok(())
@@ -91,6 +117,9 @@ impl EventCircuit {
 
     /// Read only when a frame is needed. No padding.
     pub fn snapshot(&self) -> Vec<u8> {
+        if let Engine::Cells(sim) = &self.sim {
+            return sim.snapshot();
+        }
         let mut rows = Vec::with_capacity((self.width * self.height) as usize);
         for y in 1..=self.height {
             for x in 1..=self.width {
@@ -98,6 +127,15 @@ impl EventCircuit {
             }
         }
         rows
+    }
+
+    /// Packed row-major index << 4 | output. On undefined refresh the full snapshot.
+    #[wasm_bindgen(js_name = takeChanges)]
+    pub fn take_changes(&mut self) -> Option<Vec<u32>> {
+        match &mut self.sim {
+            Engine::Wires(_) => None,
+            Engine::Cells(sim) => sim.changes(),
+        }
     }
 }
 
@@ -109,8 +147,12 @@ impl EventCircuit {
         Ok(())
     }
     fn read(&self, x: u32, y: u32) -> u8 {
+        let sim = match &self.sim {
+            Engine::Cells(sim) => return sim.get(x as usize, y as usize),
+            Engine::Wires(sim) => sim,
+        };
         DIRS.iter().fold(0, |bits, &d| {
-            bits | if self.sim.out((x as i32, y as i32), d) {
+            bits | if sim.out((x as i32, y as i32), d) {
                 d
             } else {
                 0
