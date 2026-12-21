@@ -333,7 +333,7 @@ impl Grid {
         let first = (from.0 + dx, from.1 + dy);
         let (tx, ty) = step_of(to_from);
         let last = (to.0 + tx, to.1 + ty);
-        let mut prev: HashMap<((i32, i32), u8), ((i32, i32), u8)> = HashMap::new();
+        let mut prev = HashMap::new();
         let mut q = VecDeque::new();
         let start = (first, opposite(dir));
         if !ok(first) || !self.in_free(first, opposite(dir)) {
