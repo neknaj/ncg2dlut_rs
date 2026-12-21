@@ -1,13 +1,18 @@
 {
   "name": "@neknaj/ncg2dlut-rs",
   "version": "0.1.0",
-  "private": true,
   "description": "Event-driven NCG2DLUT simulator for WebAssembly",
   "license": "MIT",
   "repository": "github:neknaj/ncg2dlut_rs",
   "publishConfig": { "access": "public" },
   "type": "module",
-  "files": ["dist"],
+  "files": [
+    "dist/events.js",
+    "dist/events.d.ts",
+    "dist/events_bg.wasm",
+    "dist/events_bg.wasm.d.ts",
+    "THIRD_PARTY_NOTICES.txt"
+  ],
   "types": "./dist/events.d.ts",
   "exports": {
     ".": { "types": "./dist/events.d.ts", "import": "./dist/events.js" },
