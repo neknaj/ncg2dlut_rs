@@ -82,3 +82,76 @@ test("frontier deduplicates toggles and preserves wire delays across rows", () =
   assert.equal(grid.takeChanges().length,0);
   grid.free();
 });
+
+test("sparse, full and sparse updates preserve pending changes and edge inputs", () => {
+  const w=258, h=260;
+  const luts = new BigUint64Array(w*h);
+  // The top wire is isolated. Below it the centers of 3x3 tiles light their
+  // neighbors after one tick, then the remaining cells after one more tick.
+  luts.fill(0x2222222200000000n,0,w);
+  luts.fill(0xfffffffffffffff0n,2*w);
+  for (let y=3;y<h;y+=3) for (let x=1;x<w;x+=3) luts[y*w+x] = 0xffffffffffffffffn;
+  for (const delayed of [false,true]) {
+    const grid = new EventCircuit(w,h,luts);
+    const expected = new Uint8Array(w*h);
+    const frame = expected.slice();
+    for (let tick=1;tick<=6;tick++) {
+      if (tick===4) grid.setInput(8,1,true);
+      if (tick===5) grid.setInput(8,1,false);
+      grid.stepN(1);
+      if (tick<=3) {
+        for (let y=2;y<h;y++) for (let x=0;x<w;x++) {
+          if (tick>Math.abs(x%3-1)+Math.abs((y-2)%3-1)) expected[y*w+x] = 15;
+        }
+      } else {
+        expected.fill(0,0,w);
+        expected[tick-4] = 2;
+      }
+      assert.deepEqual(grid.snapshot(),expected);
+      if (delayed && tick<4) continue;
+      const changes = grid.takeChanges();
+      if (tick===1) assert.equal(changes.length,w*(h-2)/9);
+      if (tick===2 || (delayed && tick===4)) assert.equal(changes,undefined);
+      if (tick===4 && !delayed) assert.deepEqual(changes,Uint32Array.of(2));
+      if (tick>=5) assert.equal(changes.length,2);
+      if (changes) for (const c of changes) frame[c >>> 4] = c & 15;
+      else frame.set(grid.snapshot());
+      assert.deepEqual(frame,expected);
+      assert.equal(grid.takeChanges().length,0);
+    }
+    grid.stepN(w);
+    assert.equal(grid.getState(w,1),0);
+    grid.takeChanges();
+    grid.stepN(1);
+    assert.equal(grid.takeChanges().length,0);
+    grid.free();
+  }
+});
+
+test("full scans preserve held corner inputs and report an unchanged tick", () => {
+  const w=264, h=249;
+  const luts = new BigUint64Array(w*h).fill(0xffffffffffffffffn);
+  const corners = [0,w-1,w*h-1,w*(h-1)];
+  for (const i of corners) luts[i] = 0xfedcba9876543210n;
+  const grid = new EventCircuit(w,h,luts);
+  for (const side of [1,2,4,8]) {
+    grid.setInput(side,1,true);
+    grid.setInput(side,(side&5) ? w : h,true);
+  }
+  grid.stepN(1);
+  const first = grid.snapshot();
+  assert.deepEqual(corners.map(i=>first[i]),[9,3,6,12]);
+  assert.equal(grid.takeChanges(),undefined);
+  grid.stepN(1);
+  assert.equal(grid.takeChanges().length,4);
+  assert.ok(grid.snapshot().every(v=>v===15));
+  grid.free();
+
+  const steady = new EventCircuit(w,h,luts.fill(0xffffffffffffffffn));
+  steady.stepN(1);
+  assert.equal(steady.takeChanges(),undefined);
+  steady.stepN(1);
+  assert.equal(steady.takeChanges().length,0);
+  assert.ok(steady.snapshot().every(v=>v===15));
+  steady.free();
+});

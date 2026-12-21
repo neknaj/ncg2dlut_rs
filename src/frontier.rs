@@ -1,7 +1,9 @@
 //! Bounded-space event scheduling for large boards.
-//! Indices in a frontier and in the LUT array exclude the ghost cells.
+//! Bitsets index the padded state. LUTs and returned indices omit ghost cells.
 
 use crate::{E, N, S, W};
+
+const LOW_NIBBLES: u64 = u64::from_le_bytes([15; 8]);
 
 struct Bits {
     masks: Vec<u64>,
@@ -18,10 +20,11 @@ impl Bits {
     #[inline]
     fn insert(&mut self, i: usize) {
         let word = i >> 6;
-        if self.masks[word] == 0 {
+        let slot = &mut self.masks[word];
+        if *slot == 0 {
             self.words.push(word as u32);
         }
-        self.masks[word] |= 1 << (i & 63);
+        *slot |= 1 << (i & 63);
     }
 
     fn drain(&mut self, mut visit: impl FnMut(usize)) {
@@ -33,38 +36,112 @@ impl Bits {
             }
         }
     }
+
+    #[inline]
+    fn exceeds(&self, limit: usize) -> bool {
+        // Each listed word contributes at most 64 cells. Avoid counting
+        // individual bits on small frontiers.
+        if self.words.len() * 64 <= limit {
+            return false;
+        }
+        let mut count = 0;
+        for &word in &self.words {
+            count += self.masks[word as usize].count_ones() as usize;
+            if count > limit {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn clear(&mut self) {
+        for word in self.words.drain(..) {
+            self.masks[word as usize] = 0;
+        }
+    }
+
+    #[inline]
+    fn neighbors(&mut self, p: usize, x: usize, delta: u8, stride: usize, len: usize) {
+        if delta & N != 0 && p >= 2 * stride {
+            self.insert(p - stride);
+        }
+        if delta & E != 0 && x + 2 < stride {
+            self.insert(p + 1);
+        }
+        if delta & S != 0 && p + 2 * stride < len {
+            self.insert(p + stride);
+        }
+        if delta & W != 0 && x > 1 {
+            self.insert(p - 1);
+        }
+    }
 }
 
 pub struct Frontier {
     width: usize,
     luts: Box<[u64]>,
     state: Vec<u8>,
-    active: Bits,
-    next: Bits,
+    // Swap only two pointers at the end of a sparse tick.
+    active: Box<Bits>,
+    next: Box<Bits>,
     dirty: Bits,
+    scan_limit: usize,
+    dense: bool,
+    full_dirty: bool,
+}
+
+// Convert a padded index to the LUT index and 1-based column.
+#[inline]
+fn unpadded(p: usize, width: usize) -> (usize, usize) {
+    let stride = width + 2;
+    let row = p / stride;
+    let col = p - row * stride;
+    ((row - 1) * width + col - 1, col)
 }
 
 #[inline]
-fn padded(i: usize, width: usize) -> usize {
-    i + 2 * (i / width) + width + 3
+fn eight(s: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(s[i..i + 8].try_into().unwrap())
+}
+
+#[inline]
+fn evaluate(lut: u64, above: u8, right: u8, below: u8, left: u8) -> u8 {
+    // The input mask times four is the bit offset of the output nibble.
+    let shift = (above & S) | (right & W) | (((below & N) | (left & E)) << 4);
+    (lut >> shift) as u8 & 15
 }
 
 impl Frontier {
     pub fn new(width: usize, luts: Box<[u64]>) -> Self {
         let n = luts.len();
-        let mut active = Bits::new(n);
-        for (i, lut) in luts.iter().enumerate() {
-            if lut & 15 != 0 {
-                active.insert(i);
+        let stride = width + 2;
+        let len = stride * (n / width + 2);
+        // Above roughly a fifth of the board a sequential scan becomes
+        // cheaper than scheduling individual cells in large Wasm workloads.
+        let scan_limit = n / 5;
+        let mut active = Bits::new(len);
+        let mut initial = 0;
+        'rows: for (y, row) in luts.chunks_exact(width).enumerate() {
+            for (x, lut) in row.iter().enumerate() {
+                if lut & 15 != 0 {
+                    initial += 1;
+                    if initial > scan_limit {
+                        break 'rows;
+                    }
+                    active.insert((y + 1) * stride + x + 1);
+                }
             }
         }
         Self {
             width,
             luts,
-            state: vec![0; (width + 2) * (n / width + 2)],
-            active,
-            next: Bits::new(n),
-            dirty: Bits::new(n),
+            state: vec![0; len],
+            active: Box::new(active),
+            next: Box::new(Bits::new(len)),
+            dirty: Bits::new(len),
+            scan_limit,
+            dense: initial > scan_limit,
+            full_dirty: false,
         }
     }
 
@@ -81,7 +158,9 @@ impl Frontier {
         let value = if high { out } else { 0 };
         if self.state[ghost] != value {
             self.state[ghost] = value;
-            self.active.insert((y - 1) * self.width + x - 1);
+            if !self.dense {
+                self.active.insert(p);
+            }
         }
     }
 
@@ -89,49 +168,112 @@ impl Frontier {
         self.state[y * (self.width + 2) + x]
     }
 
+    #[inline(always)]
     pub fn step(&mut self) {
         let width = self.width;
         let stride = width + 2;
-        let n = self.luts.len();
+        if self.dense || self.active.exceeds(self.scan_limit) {
+            self.active.clear();
+            self.step_dense();
+            return;
+        }
+        if self.active.words.is_empty() {
+            return;
+        }
         let s = &mut self.state;
         // The low nibble remains the previous tick for every neighbor.
         for &word in &self.active.words {
             let slot = &mut self.active.masks[word as usize];
             let mut bits = *slot;
             while bits != 0 {
-                let i = word as usize * 64 + bits.trailing_zeros() as usize;
-                let row = i / width;
-                let col = i - row * width;
-                let p = i + 2 * row + width + 3;
-                let input = ((s[p - stride] & S) >> 2)
-                    | ((s[p + 1] & W) >> 2)
-                    | ((s[p + stride] & N) << 2)
-                    | ((s[p - 1] & E) << 2);
-                let new = ((self.luts[i] >> (4 * input)) & 15) as u8;
+                let p = word as usize * 64 + bits.trailing_zeros() as usize;
+                let (i, col) = unpadded(p, width);
+                let new = evaluate(
+                    self.luts[i],
+                    s[p - stride],
+                    s[p + 1],
+                    s[p + stride],
+                    s[p - 1],
+                );
                 let delta = new ^ s[p];
                 if delta == 0 {
-                    *slot &= !(1u64 << (i & 63));
+                    *slot &= !(1u64 << (p & 63));
                 } else {
                     s[p] |= new << 4;
-                    self.dirty.insert(i);
-                    if delta & N != 0 && i >= width {
-                        self.next.insert(i - width);
-                    }
-                    if delta & E != 0 && col + 1 < width {
-                        self.next.insert(i + 1);
-                    }
-                    if delta & S != 0 && i + width < n {
-                        self.next.insert(i + width);
-                    }
-                    if delta & W != 0 && col != 0 {
-                        self.next.insert(i - 1);
-                    }
+                    self.dirty.insert(p);
+                    self.next.neighbors(p, col, delta, stride, s.len());
                 }
                 bits &= bits - 1;
             }
         }
-        self.active.drain(|i| s[padded(i, width)] >>= 4);
+        self.active.drain(|p| s[p] >>= 4);
         core::mem::swap(&mut self.active, &mut self.next);
+    }
+
+    #[inline(never)]
+    fn step_dense(&mut self) {
+        let width = self.width;
+        let stride = width + 2;
+        let mut changed_edges = 0;
+        // Stage in the high nibble. Every read still uses the low nibble,
+        // including reads of the previous row and the preceding block.
+        for (y, luts) in self.luts.chunks_exact(width).enumerate() {
+            let (head, rest) = self.state.split_at_mut((y + 1) * stride);
+            let above = &head[y * stride + 1..(y + 1) * stride - 1];
+            let (row, below) = rest.split_at_mut(stride);
+            let below = &below[1..stride - 1];
+            let (blocks, tail) = luts.as_chunks::<8>();
+            for (block, tables) in blocks.iter().enumerate() {
+                let x = block * 8;
+                // Compute eight independent LUT offsets, one in each byte.
+                let shifts = (eight(above, x) & u64::from_le_bytes([S; 8]))
+                    | (eight(row, x + 2) & u64::from_le_bytes([W; 8]))
+                    | ((eight(below, x) & u64::from_le_bytes([N; 8])) << 4)
+                    | ((eight(row, x) & u64::from_le_bytes([E; 8])) << 4);
+                let values =
+                    std::array::from_fn(|k| (tables[k] >> ((shifts >> (k * 8)) & 0x3c)) as u8 & 15);
+                let new = u64::from_le_bytes(values);
+                let old = eight(row, x + 1);
+                changed_edges += (new ^ old).count_ones() as usize;
+                row[x + 1..x + 9].copy_from_slice(&(old | new << 4).to_le_bytes());
+            }
+            for x in width - tail.len()..width {
+                let new = evaluate(luts[x], above[x], row[x + 2], below[x], row[x]);
+                changed_edges += (new ^ row[x + 1]).count_ones() as usize;
+                row[x + 1] |= new << 4;
+            }
+        }
+        // Each changed output bit can activate at most one neighbor.
+        // Rebuild the exact frontier when this upper bound is small.
+        self.dense = changed_edges > self.scan_limit;
+        let len = self.state.len();
+        let rows = self.state[stride..len - stride].chunks_exact_mut(stride);
+        if self.dense || changed_edges == 0 {
+            // A pending full refresh survives until changes() consumes it.
+            self.full_dirty |= self.dense;
+            for row in rows {
+                let (words, tail) = row[1..stride - 1].as_chunks_mut::<8>();
+                for word in words {
+                    *word = ((u64::from_ne_bytes(*word) >> 4) & LOW_NIBBLES).to_ne_bytes();
+                }
+                for value in tail {
+                    *value >>= 4;
+                }
+            }
+        } else {
+            for (y, row) in rows.enumerate() {
+                for (x, value) in row[1..stride - 1].iter_mut().enumerate() {
+                    let old = *value & 15;
+                    *value >>= 4;
+                    let delta = old ^ *value;
+                    if delta != 0 {
+                        let p = (y + 1) * stride + x + 1;
+                        self.dirty.insert(p);
+                        self.active.neighbors(p, x + 1, delta, stride, len);
+                    }
+                }
+            }
+        }
     }
 
     pub fn snapshot(&self) -> Vec<u8> {
@@ -147,14 +289,14 @@ impl Frontier {
     pub fn changes(&mut self) -> Option<Vec<u32>> {
         let mut updates = Vec::new();
         let limit = (self.luts.len() / 4).min(1 << 20);
-        let mut overflow = false;
-        self.dirty.drain(|i| {
-            if updates.len() == limit {
-                overflow = true;
-            } else {
-                updates.push(((i as u32) << 4) | self.state[padded(i, self.width)] as u32);
-            }
+        if core::mem::take(&mut self.full_dirty) || self.dirty.exceeds(limit) {
+            self.dirty.clear();
+            return None;
+        }
+        self.dirty.drain(|p| {
+            let (i, _) = unpadded(p, self.width);
+            updates.push(((i as u32) << 4) | self.state[p] as u32);
         });
-        (!overflow).then_some(updates)
+        Some(updates)
     }
 }
