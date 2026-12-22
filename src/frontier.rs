@@ -211,6 +211,8 @@ impl Frontier {
         let value = if high { out } else { 0 };
         if self.state[ghost] != value {
             self.state[ghost] = value;
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            self.scan.input_changed();
             if !self.dense {
                 self.active.insert(p);
             }

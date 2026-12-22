@@ -228,16 +228,86 @@ test("active rows exclude ghosts and preserve the pending changes", () => {
   }
 });
 
+function togglers(w,h) {
+  const luts=new BigUint64Array(w*h);
+  for (let y=0;y<h;y++) for (let x=0;x+1<w;x+=2) {
+    luts[y*w+x]=0x00ff00ff00ff00ffn;
+    luts[y*w+x+1]=0x00000000ffffffffn;
+  }
+  return luts;
+}
+
+test("a four-tick oscillator at the very end prevents two-tick reuse", () => {
+  for (const w of [16,17,18,31,32,33,65,79,257]) {
+    const h=13, luts=togglers(w,h);
+    // Everything else repeats every other tick. These two cells are in
+    // the last column, including widths with a one-cell scalar tail.
+    luts[w*(h-1)-1]=0x0000ffff0000ffffn;
+    luts[w*h-1]=0xf0f0f0f0f0f0f0f0n;
+    const sim=new Simd(w,h,luts);
+    try {
+      // Cover repeated attempts, including the saved mismatch.
+      for (let t=0;t<273;t++) {
+        sim.stepN(1);
+        assert.equal(sim.getState(w,h-1),[15,15,0,0][t%4]);
+        assert.equal(sim.getState(w,h),[0,15,15,0][t%4]);
+      }
+    } finally { sim.free(); }
+  }
+});
+
+test("repeated dense frames preserve every sample and react to input changes", () => {
+  const w=65,h=21, luts=togglers(w,h);
+  // The last row holds a pulse in flight after the external input drops.
+  luts.fill(0x2222222200000000n,w*(h-1));
+  const engines=[new Scalar(w,h,luts),new Simd(w,h,luts)];
+  const points=Uint16Array.of(1,1,2,1,1,h,2,h,w-1,h,w,h);
+  try {
+    for(const [level,steps] of [[false,513],[true,1],[false,2],[false,w-2],
+        [false,4],[true,78],[true,128],[false,72],[true,1],[false,133]]) {
+      for (const sim of engines) sim.setInput(8,h,level);
+      const samples=engines.map(sim=>sim.stepSamples(steps,points));
+      assert.deepEqual(samples[1],samples[0]);
+      assert.deepEqual(engines[1].paddedSnapshot(),engines[0].paddedSnapshot());
+      assert.deepEqual(engines[1].activeRows(),engines[0].activeRows());
+      assert.deepEqual(engines[1].takeChanges(),engines[0].takeChanges());
+      assert.equal(engines[1].tick,engines[0].tick);
+    }
+  } finally { for (const sim of engines) sim.free(); }
+});
+
+test("dense reuse survives a pause for sparse updates and resumption", () => {
+  const w=66, h=2, luts=new BigUint64Array(w*h);
+  // A HIGH on the top pins stops the oscillator pairs. A separate row
+  // continues to carry isolated pulses while the frontier is sparse.
+  for(let x=0;x<w;x++) for(let i=0;i<16;i+=2)
+    if(!(i & (x%2 ? 8 : 2))) luts[x]|=15n<<BigInt(4*i);
+  luts.fill(0x2222222200000000n,w);
+  const engines=[new Scalar(w,h,luts),new Simd(w,h,luts)];
+  try {
+    for(const [stop,pulse,steps] of [[false,false,67],[true,false,5],
+        [true,true,1],[true,false,4],[false,false,2],[false,false,59],
+        [false,false,9],[false,false,512],[true,false,3],[false,false,129]]) {
+      for (const sim of engines) {
+        for (let i=1;i<=w;i++) sim.setInput(1,i,stop);
+        sim.setInput(8,h,pulse);
+        sim.stepN(steps);
+      }
+      assert.deepEqual(engines[1].paddedSnapshot(),engines[0].paddedSnapshot());
+      assert.deepEqual(engines[1].activeRows(),engines[0].activeRows());
+      assert.deepEqual(engines[1].takeChanges(),engines[0].takeChanges());
+      assert.equal(engines[1].tick,engines[0].tick);
+    }
+  } finally { for(const sim of engines) sim.free(); }
+});
+
 test("dense SIMD row summaries include the right-aligned and single-cell tails", () => {
   for (const w of [64,65,66,79,257]) {
-    const h=24, luts=new BigUint64Array(w*h);
+    const h=24, luts=togglers(w,h);
     for (let y=0;y<h;y+=3) {
       // One oscillating row, one with a single HIGH at its last cell,
       // and one LOW row. The first row keeps the dense scheduler busy.
-      for (let x=0;x+1<w;x+=2) {
-        luts[y*w+x]=0x00ff00ff00ff00ffn;
-        luts[y*w+x+1]=0x00000000ffffffffn;
-      }
+      luts.fill(0n,(y+1)*w,(y+3)*w);
       luts[(y+2)*w-1]=0x1111111111111111n;
     }
     const sim=new Simd(w,h,luts);

@@ -30,16 +30,34 @@ struct Palette {
     body_len: usize,
 }
 
+// The two state buffers can also hold the two phases of a closed orbit.
+// Only adjacent dense states produced under the same inputs are eligible.
+enum History {
+    Missing,
+    // Try the most recent mismatch first, even when it is near the end.
+    Candidate(usize),
+    // Row summaries paired with the state in the other buffer.
+    Alternating(Vec<u8>),
+}
+
 pub(super) struct Plan {
     palette: Option<Palette>,
     tail_mask: v128,
     next: Vec<u8>,
     active_rows: Vec<u8>,
+    history: History,
+    retry: u8,
 }
 
 // A single busy tick is common on startup, even on a quiet board.
 // Construct tables only when the scheduler requests another full scan.
 impl Scan {
+    pub(super) fn input_changed(&mut self) {
+        if let Self::Packed(plan) = self {
+            plan.history = History::Missing;
+        }
+    }
+
     pub(super) fn active_rows(&self) -> Option<&[u8]> {
         match self {
             Self::Packed(plan) => Some(&plan.active_rows),
@@ -68,7 +86,41 @@ impl Scan {
         let Self::Packed(plan) = self else {
             return None;
         };
-        let changed = plan.advance(width, luts, state, scan_limit);
+        // In a changing circuit the first mismatch may move. Space probes
+        // apart so that even a late mismatch does not repeat a full scan
+        // each tick. This cooldown survives sparse steps and input pulses.
+        if plan.retry != 0 {
+            plan.retry -= 1;
+        } else if let History::Candidate(index) = plan.history {
+            plan.history = match plan.first_mismatch(width, luts, state, index) {
+                Some(i) => {
+                    plan.retry = 127;
+                    History::Candidate(i)
+                }
+                None => History::Alternating(
+                    plan.next
+                        .chunks_exact(width + 2)
+                        .skip(1)
+                        .take(luts.len() / width)
+                        .map(|row| u8::from(row_active(&row[1..=width])))
+                        .collect(),
+                ),
+            };
+        }
+        let changed = if let History::Alternating(rows) = &mut plan.history {
+            // Both transitions flip exactly the same set of output bits.
+            std::mem::swap(&mut plan.active_rows, rows);
+            scan_limit + 1
+        } else {
+            let changed = plan.advance(width, luts, state, scan_limit);
+            if changed <= scan_limit {
+                // The sparse scheduler can modify a single buffer in place.
+                plan.history = History::Missing;
+            } else if let History::Missing = plan.history {
+                plan.history = History::Candidate(0);
+            }
+            changed
+        };
         std::mem::swap(state, &mut plan.next);
         Some((changed, &plan.next))
     }
@@ -308,10 +360,46 @@ impl Plan {
         mask[..LANES - width % LANES].fill(0);
         Some(Self {
             palette: Palette::build(width, luts),
+            history: History::Missing,
+            retry: 0,
             active_rows: vec![0; luts.len() / width],
             tail_mask: load(&mask),
             next,
         })
+    }
+
+    // Confirm F(current) == previous before reusing the previous buffer.
+    // This probe is independent of the SIMD layout and covers the row tails.
+    fn first_mismatch(
+        &self,
+        width: usize,
+        luts: &[u64],
+        state: &[u8],
+        index: usize,
+    ) -> Option<usize> {
+        let stride = width + 2;
+        let mismatch = |p: usize, lut| {
+            evaluate(
+                lut,
+                state[p - stride],
+                state[p + 1],
+                state[p + stride],
+                state[p - 1],
+            ) != self.next[p]
+        };
+        let p = (index / width + 1) * stride + index % width + 1;
+        if mismatch(p, luts[index]) {
+            return Some(index);
+        }
+        for (y, row) in luts.chunks_exact(width).enumerate() {
+            let start = (y + 1) * stride + 1;
+            for (x, &lut) in row.iter().enumerate() {
+                if mismatch(start + x, lut) {
+                    return Some(y * width + x);
+                }
+            }
+        }
+        None
     }
 
     fn advance(&mut self, width: usize, luts: &[u64], state: &[u8], scan_limit: usize) -> usize {
