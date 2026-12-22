@@ -21,6 +21,34 @@ test("bounds and input masks", () => {
   grid.free();
 });
 
+test("reading a group preserves coordinate order, tick and pending changes", () => {
+  for (const [w,h] of [[2,2],[8192,9]]) {
+    const luts = new BigUint64Array(w*h);
+    luts[0] = 0x2222222200000000n;
+    luts[w*h-1] = 0xaaaaaaaaaaaaaaaan;
+    const grid = new EventCircuit(w,h,luts);
+    try {
+      const points = Uint16Array.of(w,h,1,1,1,h,w,h);
+      assert.deepEqual(grid.getStates(points), new Uint8Array(4));
+      grid.setInput(8,1,true);
+      grid.stepN(1);
+      const first = grid.getStates(points);
+      assert.deepEqual(first,Uint8Array.of(10,2,0,10));
+      assert.deepEqual(grid.getStates(new Uint16Array()),new Uint8Array());
+      for (const bad of [[1],[1,1,w+1,h],[0,h],[w,0],[1,h+1]]) {
+        assert.throws(() => grid.getStates(Uint16Array.from(bad)));
+      }
+      assert.equal(grid.tick,1n);
+      // Only getStates follows the caller's order. Changes follow discovery order.
+      if (w*h>65536) assert.deepEqual(grid.takeChanges().sort(),Uint32Array.of(2,(w*h-1)*16+10));
+      grid.setInput(8,1,false);
+      grid.stepN(1);
+      assert.deepEqual(grid.getStates(points),Uint8Array.of(10,0,0,10));
+      assert.deepEqual(first,Uint8Array.of(10,2,0,10));
+    } finally { grid.free(); }
+  }
+});
+
 test("a closed bidirectional wire loop remains LOW", () => {
   const wires = new BigUint64Array(4096).fill(0xaa22aa2288008800n);
   wires[0] = 0x2200220022002200n;

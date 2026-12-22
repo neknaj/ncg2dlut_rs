@@ -115,6 +115,20 @@ impl EventCircuit {
         Ok(self.read(x, y))
     }
 
+    /// Read 1-based (x, y) pairs in order, without consuming pending changes.
+    #[wasm_bindgen(js_name = getStates)]
+    pub fn get_states(&self, points: &[u16]) -> Result<Vec<u8>, String> {
+        let (sites, tail) = points.as_chunks::<2>();
+        if !tail.is_empty() {
+            return Err("expected (x, y) pairs".into());
+        }
+        let mut values = Vec::with_capacity(sites.len());
+        for &[x, y] in sites {
+            values.push(self.get_state(u32::from(x), u32::from(y))?);
+        }
+        Ok(values)
+    }
+
     /// Read only when a frame is needed. No padding.
     pub fn snapshot(&self) -> Vec<u8> {
         if let Engine::Cells(sim) = &self.sim {

@@ -25,6 +25,9 @@ function compare(width, height, luts) {
       }
       const expected = engines[0].snapshot();
       assert.deepEqual(engines[1].snapshot(), expected);
+      const points = Uint16Array.of(width,height,1,1,width,1,1,height);
+      assert.deepEqual(engines[1].getStates(points),
+        Uint8Array.of(expected.at(-1),expected[0],expected[width-1],expected.at(-width)));
       if (t%3 === 0) continue;
       const changes = engines[1].takeChanges();
       assert.deepEqual(changes, engines[0].takeChanges());
