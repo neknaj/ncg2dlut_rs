@@ -222,7 +222,10 @@ impl Frontier {
         let width = self.width;
         let stride = width + 2;
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        if let Some((changed, old)) = self.scan.step(width, &self.luts, &mut self.state) {
+        if let Some((changed, old)) =
+            self.scan
+                .step(width, &self.luts, &mut self.state, self.scan_limit)
+        {
             self.dense = changed > self.scan_limit;
             self.full_dirty |= self.dense;
             if !self.dense && changed != 0 {

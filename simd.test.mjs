@@ -99,6 +99,27 @@ test("more than 4096 unique groups use the scalar scan", () => {
   compare(256,257,tables(256*257));
 });
 
+test("full scans stop counting only after the changed-edge threshold", () => {
+  const w=261, h=257, n=w*h, limit=Math.floor(n/5);
+  for (const count of [limit-1,limit,limit+1,n-w]) {
+    // Every cell raises its north output on tick 1. On tick 2 only the
+    // prefix that inverts its southern input changes, one edge per cell.
+    const luts=new BigUint64Array(n).fill(0x1111111111111111n);
+    luts.fill(0x0000111100001111n,0,count);
+    const sim=new Simd(w,h,luts);
+    try {
+      sim.stepN(1);
+      assert.equal(sim.takeChanges(),undefined);
+      sim.stepN(1);
+      assert.deepEqual(sim.snapshot(),new Uint8Array(n).fill(1,count));
+      const changes=sim.takeChanges();
+      if (count>limit) assert.equal(changes,undefined);
+      else assert.equal(changes.length,count);
+      assert.equal(sim.takeChanges().length,0);
+    } finally { sim.free(); }
+  }
+});
+
 test("a busy board can return to sparse scheduling with held inputs", () => {
   const w=259, h=257;
   const luts=new BigUint64Array(w*h).fill(0xffffffffffffffffn);

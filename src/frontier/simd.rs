@@ -32,6 +32,7 @@ impl Scan {
         width: usize,
         luts: &[u64],
         state: &mut Vec<u8>,
+        scan_limit: usize,
     ) -> Option<(usize, &[u8])> {
         match self {
             Self::Cold => {
@@ -47,7 +48,7 @@ impl Scan {
         let Self::Packed(plan) = self else {
             return None;
         };
-        let changed = plan.advance(width, luts, state);
+        let changed = plan.advance(width, luts, state, scan_limit);
         std::mem::swap(state, &mut plan.next);
         Some((changed, &plan.next))
     }
@@ -84,6 +85,37 @@ fn select(tables: &Group, above: v128, right: v128, below: v128, left: v128) -> 
     let byte = v128_bitselect(half(4), half(0), w);
     // The final mask also removes bits shifted across the byte boundary.
     v128_and(v128_bitselect(u16x8_shr(byte, 4), byte, n), u8x16_splat(15))
+}
+
+// Once the scheduler has enough changes to select another dense tick,
+// the remaining rows need only compute the new state.
+#[inline]
+fn advance_row<const COUNT: bool>(
+    groups: &[Group],
+    ids: &[u16],
+    above: &[u8],
+    row: &[u8],
+    below: &[u8],
+    dst: &mut [u8],
+) -> usize {
+    let mut changed = 0;
+    for (block, &id) in ids.iter().enumerate() {
+        let x = block * LANES;
+        let new = select(
+            &groups[id as usize],
+            load(&above[x..]),
+            load(&row[x + 2..]),
+            load(&below[x..]),
+            load(&row[x..]),
+        );
+        if COUNT {
+            let diff = v128_xor(new, load(&row[x + 1..]));
+            changed += (i64x2_extract_lane::<0>(diff).count_ones()
+                + i64x2_extract_lane::<1>(diff).count_ones()) as usize;
+        }
+        store(&mut dst[x + 1..], new);
+    }
+    changed
 }
 
 impl Plan {
@@ -131,7 +163,9 @@ impl Plan {
         })
     }
 
-    fn advance(&mut self, width: usize, luts: &[u64], state: &[u8]) -> usize {
+    // The count is exact up to scan_limit. Above it the scheduler only
+    // needs to distinguish a full scan from sparse updates.
+    fn advance(&mut self, width: usize, luts: &[u64], state: &[u8], scan_limit: usize) -> usize {
         let stride = width + 2;
         let bottom = state.len() - stride;
         self.next[..stride].copy_from_slice(&state[..stride]);
@@ -145,20 +179,10 @@ impl Plan {
             let dst = &mut self.next[start..start + stride];
             dst[0] = row[0];
             dst[width + 1] = row[width + 1];
-            for (block, &id) in ids.iter().enumerate() {
-                let x = block * LANES;
-                let new = select(
-                    &self.groups[id as usize],
-                    load(&above[x..]),
-                    load(&row[x + 2..]),
-                    load(&below[x..]),
-                    load(&row[x..]),
-                );
-                let diff = v128_xor(new, load(&row[x + 1..]));
-                changed += (i64x2_extract_lane::<0>(diff).count_ones()
-                    + i64x2_extract_lane::<1>(diff).count_ones())
-                    as usize;
-                store(&mut dst[x + 1..], new);
+            if changed <= scan_limit {
+                changed += advance_row::<true>(&self.groups, ids, above, row, below, dst);
+            } else {
+                advance_row::<false>(&self.groups, ids, above, row, below, dst);
             }
             for x in ids.len() * LANES..width {
                 let new = evaluate(luts[y * width + x], above[x], row[x + 2], below[x], row[x]);
