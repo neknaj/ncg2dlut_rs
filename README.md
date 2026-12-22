@@ -43,6 +43,37 @@ LUT は外周を含めず行優先で渡す。初期出力は全セル LOW。方
 
 開発版の `activeRows()` は、各行に HIGH の出力があれば 1、全出力が LOW なら 0 を格納した長さ `height` の `Uint8Array` を返す。先頭は回路本体の1行目で、外周入力は集計対象から除く。`paddedSnapshot()` と同じく配線を遅延線として処理する回路では `undefined` を返す。
 
+### 大規模回路の初期化
+
+開発版は用途に応じて LUT の渡し方を選択できる。以下の例は `await init()` の後に実行する。
+
+`EventCircuit.fromSparse(width, height, entries)` は空きセルの多い回路を生成する。`entries` は各セルを 3 個の `u32` で表す `Uint32Array` である。順に、外周を除いた 0 起点の行優先インデックス、LUT の下位 32 bit、上位 32 bit を格納する。各インデックスは 1 回だけ指定し、LUT が 0 のセルは省略する。格納順は任意である。
+
+```ts
+const sim = EventCircuit.fromSparse(8192, 8192,
+  Uint32Array.of(0, 0, 0x22222222, 1, 0, 0x22222222));
+try {
+  sim.setInput(8, 1, true);
+  sim.stepN(2);
+  console.log(sim.getState(2, 1)); // 2
+} finally {
+  sim.free();
+}
+```
+
+この形式では、外周を含む状態配列を 64 セルずつに分割し、使用セルが存在する区間に LUT を割り当てる。信号が変化した辺に隣接するセルを評価する。状態配列と更新候補のビット列は盤面全体に対応する。
+
+`EventCircuit.beginLuts(width, height)` は行優先の LUT 列を分割して受け取る。`append` は `BigUint64Array` の内容をその場でコピーする。最後に `finish()` を呼び出すと、受け取ったセル数を検査し、通常のコンストラクタと同じ方式で回路を生成する。`finish()` は成否にかかわらず入力オブジェクトを消費する。途中で処理を中止するときは `free()` で解放する。
+
+```ts
+const input = EventCircuit.beginLuts(2, 1);
+const part = BigUint64Array.of(0x2222222200000000n);
+input.append(part);
+input.append(part);
+const sim = input.finish();
+sim.free();
+```
+
 ### 入力を固定した一括実行
 
 開発版の `stepN` と `stepSamples` は、開始時点で回路が安定していれば 1 tick 分の出力を後続の tick にも使用する。隣接セルを評価する方式では、全体走査が不要で、次の更新候補が 0 セルのときに安定と判定する。

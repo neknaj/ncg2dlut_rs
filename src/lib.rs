@@ -20,15 +20,46 @@ pub struct EventCircuit {
     busy: u8,
 }
 
+fn grid_area(width: u32, height: u32) -> Option<usize> {
+    if (1..=8192).contains(&width) && (1..=8192).contains(&height) {
+        Some((width * height) as usize)
+    } else {
+        None
+    }
+}
+
+/// Incrementally prepare a flat circuit without retaining a second board
+/// of LUTs in the JavaScript heap. The caller supplies complete rows or
+/// any other consecutive groups of cells in row-major order.
+#[wasm_bindgen]
+pub struct LutInput {
+    width: u32,
+    height: u32,
+    luts: Vec<u64>,
+}
+
+#[wasm_bindgen]
+impl LutInput {
+    pub fn append(&mut self, luts: &[u64]) -> Result<(), String> {
+        let count = (self.width * self.height) as usize;
+        if luts.len() > count - self.luts.len() {
+            return Err("too many LUTs".into());
+        }
+        self.luts.extend_from_slice(luts);
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<EventCircuit, String> {
+        EventCircuit::new(self.width, self.height, self.luts.into_boxed_slice())
+    }
+}
+
 #[wasm_bindgen]
 impl EventCircuit {
     /// Row-major LUTs without ghost cells. Initial state is LOW.
     #[wasm_bindgen(constructor)]
     pub fn new(width: u32, height: u32, luts: Box<[u64]>) -> Result<EventCircuit, String> {
-        if !(1..=8192).contains(&width)
-            || !(1..=8192).contains(&height)
-            || luts.len() != (width * height) as usize
-        {
+        if grid_area(width, height) != Some(luts.len()) {
             return Err("invalid grid dimensions or LUT count".into());
         }
         if luts.len() > 65_536 || Frontier::starts_dense(width as usize, &luts) {
@@ -59,6 +90,39 @@ impl EventCircuit {
         drop(g);
         Ok(Self {
             sim: Engine::Wires(Box::new(Events::new(sim))),
+            width,
+            height,
+            ticks: 0,
+            busy: 0,
+        })
+    }
+
+    /// Receive a flat table in bounded chunks. Finish consumes the input.
+    #[wasm_bindgen(js_name = beginLuts)]
+    pub fn begin_luts(width: u32, height: u32) -> Result<LutInput, String> {
+        let count = grid_area(width, height).ok_or("invalid grid dimensions")?;
+        Ok(LutInput {
+            width,
+            height,
+            luts: Vec::with_capacity(count),
+        })
+    }
+
+    /// Nonempty LUTs in (zero-based index, low word, high word) order.
+    /// All other cells and the initial state are LOW.
+    #[wasm_bindgen(js_name = fromSparse)]
+    pub fn from_sparse(width: u32, height: u32, entries: &[u32]) -> Result<EventCircuit, String> {
+        let (cells, tail) = entries.as_chunks::<3>();
+        let count = grid_area(width, height).ok_or("invalid grid dimensions")?;
+        if !tail.is_empty() || cells.len() > count {
+            return Err("invalid sparse LUT count".into());
+        }
+        Ok(Self {
+            sim: Engine::Cells(Frontier::from_sparse(
+                width as usize,
+                height as usize,
+                cells,
+            )?),
             width,
             height,
             ticks: 0,

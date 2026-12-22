@@ -8,6 +8,98 @@ await initScalar({module_or_path: await readFile(new URL("./dist/events_bg.wasm"
 await initSimd({module_or_path: await readFile(new URL("./target/simd/events_bg.wasm", import.meta.url))});
 
 for (const Engine of [Scalar, Simd]) {
+  test("sparse LUTs match flat tables across padded word and row boundaries", () => {
+    for (const [w,h] of [[1,1],[1,137],[131,1],[61,12],[62,12],[63,12],[65,9],[257,256]]) {
+      const luts=new BigUint64Array(w*h);
+      const entries=[];
+      let seed=0xc0181;
+      function next() {
+        seed=(Math.imul(seed,1664525)+1013904223)>>>0;
+        return seed;
+      }
+      const probes=[];
+      // Reverse order, separated pages and several entries in one page.
+      for(let i=w*h-1;i>=0;i--) {
+        const edge=i<w || i>=(h-1)*w || i%w===0 || i%w===w-1;
+        if (!edge && (w*h>1000 || next()%4)) continue;
+        const lo=next(),hi=next();
+        entries.push(i,lo,hi);
+        luts[i]=BigInt(lo) | BigInt(hi)<<32n;
+        if (probes.length<32) probes.push(i%w+1,Math.floor(i/w)+1);
+      }
+      const points=Uint16Array.of(1,1,w,h,Math.ceil(w/2),Math.ceil(h/2),...probes);
+      const a=Engine.fromSparse(w,h,Uint32Array.from(entries));
+      const b=new Engine(w,h,luts);
+      const visible=new Uint8Array(w*h);
+      try {
+        for(const n of [0,1,2,3,17,64,1,129,2,65]) {
+          for(const side of [1,2,4,8]){
+            const index=1+next()%((side&5)?w:h),high=(next()>>>17&1)===1;
+            a.setInput(side,index,high);
+            b.setInput(side,index,high);
+          }
+          const actual=a.stepSamples(n,points);
+          for(let i=0;i<n;i++) {
+            b.stepN(1);
+            const offset=i*points.length/2;
+            assert.deepEqual(actual.subarray(offset,offset+points.length/2),b.getStates(points));
+          }
+          assert.equal(a.tick,b.tick);
+          const changes=a.takeChanges();
+          if(changes) for (const change of changes) visible[change>>>4]=change&15;
+          else visible.set(a.snapshot());
+          assert.deepEqual(visible,b.snapshot());
+          assert.deepEqual(a.snapshot(),visible);
+          assert.deepEqual(a.takeChanges(),new Uint32Array());
+        }
+      } finally {a.free();b.free();}
+    }
+  });
+  test("sparse layout accepts an empty table and rejects malformed entries", () => {
+    const a=Engine.fromSparse(513,257,new Uint32Array());
+    try {
+      a.setInput(1,513,true);
+      a.stepN(65535);
+      assert.deepEqual(a.takeChanges(),new Uint32Array());
+      assert.ok(a.snapshot().every(v=>v===0));
+      assert.equal(a.paddedSnapshot()[513],4);
+    } finally {a.free();}
+    for(const [w,h,entries] of [
+      [0,1,[]],[1,8193,[]],[2,2,[1,2]],[2,2,[4,0,1]],
+      [2,2,[3,0,0]],[2,2,[3,1,0,3,0,1]],[1,1,[0,1,0,0,2,0]]
+    ])assert.throws(()=>Engine.fromSparse(w,h,Uint32Array.from(entries)));
+  });
+
+  test("incremental LUT loading validates bounds and preserves order and high bits", () => {
+    assert.throws(()=>Engine.beginLuts(8193,1));
+    assert.throws(()=>Engine.beginLuts(1,0));
+    const short=Engine.beginLuts(2,1);
+    short.append(BigUint64Array.of(0n));
+    assert.throws(()=>short.finish());
+    const w=1025,h=257;
+    const words=BigUint64Array.from({length:w*h},(_,i)=>[0xffffffffffffffffn,0n,0x8000000000000001n,0x2222222200000000n][i%4]);
+    const input=Engine.beginLuts(w,h);
+    const head=words.slice(0,17);
+    input.append(new BigUint64Array());
+    input.append(head);
+    head.fill(0n);
+    assert.throws(()=>input.append(words));
+    input.append(words.subarray(17,262144));
+    input.append(words.subarray(262144));
+    const actual=input.finish();
+    const expected=new Engine(w,h,words);
+    try {
+      for(const n of [1,2,3,5]){
+        for(const g of [actual,expected]){
+          g.setInput(8,h,n!==2);
+          g.stepN(n);
+        }
+        assert.deepEqual(actual.snapshot(),expected.snapshot());
+        assert.deepEqual(actual.takeChanges(),expected.takeChanges());
+      }
+    }finally{ actual.free();expected.free(); }
+  });
+
   test("choose a scheduler from activity, not occupancy alone", () => {
     const n=65536;
     const luts=new BigUint64Array(n);

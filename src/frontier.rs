@@ -1,5 +1,6 @@
 //! Bounded-space event scheduling for large boards.
-//! Bitsets index the padded state. LUTs and returned indices omit ghost cells.
+//! Bitsets and sparse LUT pages index the padded state. Flat LUTs and
+//! returned indices omit ghost cells.
 
 use crate::{E, N, S, W};
 
@@ -82,7 +83,11 @@ impl Bits {
 
 pub struct Frontier {
     width: usize,
+    area: usize,
+    // Flat LUTs are row-major without padding. A sparse table stores
+    // one block per populated 64-bit word of the padded frontier.
     luts: Box<[u64]>,
+    offsets: Box<[u32]>,
     state: Vec<u8>,
     // Swap only two pointers at the end of a sparse tick.
     active: Box<Bits>,
@@ -183,15 +188,67 @@ impl Frontier {
                 }
             }
         }
+        Self::build(width, n, luts, Box::default(), active, initial > scan_limit)
+    }
+
+    pub fn from_sparse(width: usize, height: usize, entries: &[[u32; 3]]) -> Result<Self, String> {
+        let area = width * height;
+        let stride = width + 2;
+        let len = stride * (height + 2);
+        let mut offsets = vec![0u32; len.div_ceil(64)];
+        let mut luts = vec![0; 64]; // Offset zero denotes an empty word.
+        let mut active = Bits::new(len);
+        for &[i, lo, hi] in entries {
+            let i = i as usize;
+            let lut = (u64::from(hi) << 32) | u64::from(lo);
+            if i >= area || lut == 0 {
+                return Err("invalid sparse LUT entry".into());
+            }
+            let p = (1 + i / width) * stride + 1 + i % width;
+            let offset = &mut offsets[p >> 6];
+            if *offset == 0 {
+                *offset = luts.len() as u32;
+                luts.resize(luts.len() + 64, 0);
+            }
+            let entry = &mut luts[*offset as usize + (p & 63)];
+            if *entry != 0 {
+                return Err("duplicate sparse LUT entry".into());
+            }
+            *entry = lut;
+            if lut & 15 != 0 {
+                active.insert(p);
+            }
+        }
+        Ok(Self::build(
+            width,
+            area,
+            luts.into_boxed_slice(),
+            offsets.into_boxed_slice(),
+            active,
+            false,
+        ))
+    }
+
+    fn build(
+        width: usize,
+        area: usize,
+        luts: Box<[u64]>,
+        offsets: Box<[u32]>,
+        active: Bits,
+        dense: bool,
+    ) -> Self {
+        let len = (width + 2) * (area / width + 2);
         Self {
             width,
+            area,
             luts,
+            offsets,
             state: vec![0; len],
             active: Box::new(active),
             next: Box::new(Bits::new(len)),
             dirty: Bits::new(len),
-            scan_limit,
-            dense: initial > scan_limit,
+            scan_limit: area / 5,
+            dense,
             full_dirty: false,
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             scan: simd::Scan::default(),
@@ -236,7 +293,7 @@ impl Frontier {
     pub fn step(&mut self) {
         let width = self.width;
         let stride = width + 2;
-        if self.dense || self.active.exceeds(self.scan_limit) {
+        if self.offsets.is_empty() && (self.dense || self.active.exceeds(self.scan_limit)) {
             self.active.clear();
             self.step_dense();
             return;
@@ -248,17 +305,28 @@ impl Frontier {
         // The low nibble remains the previous tick for every neighbor.
         for &word in &self.active.words {
             let slot = &mut self.active.masks[word as usize];
+            // An unallocated word only contains empty cells. These stay
+            // LOW even if an adjacent output or boundary input changes.
+            let page = if self.offsets.is_empty() {
+                None
+            } else {
+                let offset = self.offsets[word as usize] as usize;
+                if offset == 0 {
+                    *slot = 0;
+                    continue;
+                }
+                Some(&self.luts[offset..offset + 64])
+            };
             let mut bits = *slot;
             while bits != 0 {
                 let p = word as usize * 64 + bits.trailing_zeros() as usize;
-                let (i, col) = unpadded(p, width);
-                let new = evaluate(
-                    self.luts[i],
-                    s[p - stride],
-                    s[p + 1],
-                    s[p + stride],
-                    s[p - 1],
-                );
+                let (lut, col) = if let Some(block) = page {
+                    (block[p & 63], p % stride)
+                } else {
+                    let (i, col) = unpadded(p, width);
+                    (self.luts[i], col)
+                };
+                let new = evaluate(lut, s[p - stride], s[p + 1], s[p + stride], s[p - 1]);
                 let delta = new ^ s[p];
                 if delta == 0 {
                     *slot &= !(1u64 << (p & 63));
@@ -389,7 +457,7 @@ impl Frontier {
     }
 
     pub fn snapshot(&self) -> Vec<u8> {
-        let mut cells = Vec::with_capacity(self.luts.len());
+        let mut cells = Vec::with_capacity(self.area);
         let stride = self.width + 2;
         for row in self.state[stride..self.state.len() - stride].chunks_exact(stride) {
             cells.extend_from_slice(&row[1..stride - 1]);
@@ -400,7 +468,7 @@ impl Frontier {
     // Return the current output once per changed cell, or request a full frame.
     pub fn changes(&mut self) -> Option<Vec<u32>> {
         let mut updates = Vec::new();
-        let limit = (self.luts.len() / 4).min(1 << 20);
+        let limit = (self.area / 4).min(1 << 20);
         if core::mem::take(&mut self.full_dirty) || self.dirty.exceeds(limit) {
             self.dirty.clear();
             return None;
