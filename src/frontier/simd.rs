@@ -266,22 +266,29 @@ fn advance_row<const COUNT: bool>(
 ) -> (usize, v128) {
     let mut changed = 0;
     let mut outputs = i8x16_splat(0);
-    for (block, tables) in blocks.enumerate() {
-        let x = block * LANES;
-        let new = tables.apply(
-            load(&above[x..]),
-            load(&row[x + 2..]),
-            load(&below[x..]),
-            load(&row[x..]),
-        );
+    // Prove the slice width once per row. Each iterator yields a
+    // complete group of 16 cells, with the horizontal inputs offset by
+    // one byte on either side. The caller handles the partial group.
+    let north = above.as_chunks::<LANES>().0;
+    let east = row[2..].as_chunks::<LANES>().0;
+    let south = below.as_chunks::<LANES>().0;
+    let west = row.as_chunks::<LANES>().0;
+    let current = row[1..].as_chunks::<LANES>().0;
+    let target = dst[1..].as_chunks_mut::<LANES>().0;
+    let vertical = north.iter().zip(south);
+    let horizontal = east.iter().zip(west);
+    let cells = current.iter().zip(target);
+    for (((n, s), (e, w)), ((old, dst), tables)) in vertical.zip(horizontal).zip(cells.zip(blocks))
+    {
+        let new = tables.apply(load(n), load(e), load(s), load(w));
         if COUNT {
-            let diff = v128_xor(new, load(&row[x + 1..]));
+            let diff = v128_xor(new, load(old));
             changed += count_edges(diff);
         }
         // Only the presence of a HIGH output matters for the overview.
         // Reduce once per row, keeping the accumulator in a vector register.
         outputs = v128_or(outputs, new);
-        store(&mut dst[x + 1..], new);
+        store(dst, new);
     }
     (changed, outputs)
 }
