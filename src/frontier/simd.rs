@@ -21,6 +21,8 @@ pub(super) enum Scan {
 pub(super) struct Plan {
     groups: Vec<Group>,
     indices: Vec<u16>,
+    body_len: usize,
+    tail_mask: v128,
     next: Vec<u8>,
 }
 
@@ -87,6 +89,12 @@ fn select(tables: &Group, above: v128, right: v128, below: v128, left: v128) -> 
     v128_and(v128_bitselect(u16x8_shr(byte, 4), byte, n), u8x16_splat(15))
 }
 
+#[inline]
+fn count_edges(diff: v128) -> usize {
+    (i64x2_extract_lane::<0>(diff).count_ones() + i64x2_extract_lane::<1>(diff).count_ones())
+        as usize
+}
+
 // Once the scheduler has enough changes to select another dense tick,
 // the remaining rows need only compute the new state.
 #[inline]
@@ -110,8 +118,7 @@ fn advance_row<const COUNT: bool>(
         );
         if COUNT {
             let diff = v128_xor(new, load(&row[x + 1..]));
-            changed += (i64x2_extract_lane::<0>(diff).count_ones()
-                + i64x2_extract_lane::<1>(diff).count_ones()) as usize;
+            changed += count_edges(diff);
         }
         store(&mut dst[x + 1..], new);
     }
@@ -123,42 +130,58 @@ impl Plan {
         if width < LANES {
             return None;
         }
+        let rows = luts.chunks_exact(width);
+        let body_len = (width / LANES) * rows.len();
+        // A single remaining cell costs less as a scalar than as 16 lanes.
+        let tails = if width % LANES > 1 { rows.len() } else { 0 };
         let mut indices = Vec::new();
-        indices
-            .try_reserve_exact((width / LANES) * (luts.len() / width))
-            .ok()?;
+        indices.try_reserve_exact(body_len + tails).ok()?;
         let mut groups = Vec::new();
         let mut cache = HashMap::new();
         let mut previous = None;
-        for row in luts.chunks_exact(width) {
-            for tables in row.as_chunks::<LANES>().0 {
-                if let Some((last, id)) = previous
-                    && last == tables
-                {
-                    indices.push(id);
-                    continue;
-                }
-                let id = if let Some(&id) = cache.get(tables) {
-                    id
-                } else {
-                    if groups.len() == MAX_GROUPS {
+        // Intern complete blocks first. A large variety of tails must not
+        // evict a row body that already fits in the palette.
+        let body = rows.clone().flat_map(|row| row.as_chunks::<LANES>().0);
+        let ends = rows
+            .take(tails)
+            .map(|row| row.last_chunk::<LANES>().unwrap());
+        for tables in body.chain(ends) {
+            if let Some((last, id)) = previous
+                && last == tables
+            {
+                indices.push(id);
+                continue;
+            }
+            let id = if let Some(&id) = cache.get(tables) {
+                id
+            } else {
+                if groups.len() == MAX_GROUPS {
+                    if indices.len() < body_len {
                         return None;
                     }
-                    let id = groups.len() as u16;
-                    groups.push(transpose(tables));
-                    cache.insert(tables, id);
-                    id
-                };
-                previous = Some((tables, id));
-                indices.push(id);
-            }
+                    indices.truncate(body_len);
+                    break;
+                }
+                let id = groups.len() as u16;
+                groups.push(transpose(tables));
+                cache.insert(tables, id);
+                id
+            };
+            previous = Some((tables, id));
+            indices.push(id);
         }
         let mut next = Vec::new();
         next.try_reserve_exact(len).ok()?;
         next.resize(len, 0);
+        // The final vector ends at the right edge of the row. Only its
+        // previously unprocessed suffix contributes to the change count.
+        let mut mask = [u8::MAX; LANES];
+        mask[..LANES - width % LANES].fill(0);
         Some(Self {
             groups,
             indices,
+            body_len,
+            tail_mask: load(&mask),
             next,
         })
     }
@@ -171,7 +194,8 @@ impl Plan {
         self.next[..stride].copy_from_slice(&state[..stride]);
         self.next[bottom..].copy_from_slice(&state[bottom..]);
         let mut changed = 0;
-        for (y, ids) in self.indices.chunks_exact(width / LANES).enumerate() {
+        let (body, tails) = self.indices.split_at(self.body_len);
+        for (y, ids) in body.chunks_exact(width / LANES).enumerate() {
             let start = (y + 1) * stride;
             let row = &state[start..start + stride];
             let above = &state[start - stride + 1..start - 1];
@@ -184,10 +208,27 @@ impl Plan {
             } else {
                 advance_row::<false>(&self.groups, ids, above, row, below, dst);
             }
-            for x in ids.len() * LANES..width {
-                let new = evaluate(luts[y * width + x], above[x], row[x + 2], below[x], row[x]);
-                changed += (new ^ row[x + 1]).count_ones() as usize;
-                dst[x + 1] = new;
+            if let Some(&id) = tails.get(y) {
+                // Both writes in the overlap read the same previous tick.
+                let x = width - LANES;
+                let new = select(
+                    &self.groups[id as usize],
+                    load(&above[x..]),
+                    load(&row[x + 2..]),
+                    load(&below[x..]),
+                    load(&row[x..]),
+                );
+                if changed <= scan_limit {
+                    let diff = v128_xor(new, load(&row[x + 1..]));
+                    changed += count_edges(v128_and(diff, self.tail_mask));
+                }
+                store(&mut dst[x + 1..], new);
+            } else {
+                for x in ids.len() * LANES..width {
+                    let new = evaluate(luts[y * width + x], above[x], row[x + 2], below[x], row[x]);
+                    changed += (new ^ row[x + 1]).count_ones() as usize;
+                    dst[x + 1] = new;
+                }
             }
         }
         changed

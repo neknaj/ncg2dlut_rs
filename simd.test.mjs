@@ -163,6 +163,10 @@ test("SIMD rows, partial rows, held inputs and pending updates", () => {
   }
 });
 
+test("each partial vector matches the scalar engine at both row boundaries", () => {
+  for (let w=17;w<32;w++) compare(w,33,tables(w*33));
+});
+
 test("a padded snapshot is a transferable copy with four independent input edges", () => {
   for (const Engine of [Scalar, Simd]) {
     const w=257, h=256, stride=w+2;
@@ -204,6 +208,10 @@ test("a padded snapshot is a transferable copy with four independent input edges
 
 test("more than 4096 unique groups use the scalar scan", () => {
   compare(256,257,tables(256*257));
+});
+
+test("partial rows stay correct when only the complete vectors fit the palette", () => {
+  compare(25,3000,tables(25*3000));
 });
 
 test("full scans stop counting only after the changed-edge threshold", () => {
