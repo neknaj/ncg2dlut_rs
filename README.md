@@ -28,6 +28,8 @@ LUT は外周を含めず行優先で渡す。初期出力は全セル LOW。方
 
 `getState(x, y)` は指定セルの4方向出力を返す。開発版の `getStates(points)` には、1起点の座標を `Uint16Array.of(x1, y1, x2, y2, …)` の順に渡す。戻り値は指定順に出力を並べた `Uint8Array` である。どちらの操作も tick と `takeChanges()` の差分を維持する。
 
+開発版の `stepSamples(count, points)` は境界入力を固定して `count` tick 進め、各 tick の更新直後に `getStates(points)` と同じ順で出力を記録する。戻り値は各 tick の記録を時系列に連結した `Uint8Array` である。1 回の上限は 65,535 tick、観測点数と tick 数の積は 65,536 までとする。引数の検査は最初の更新前に完了する。`takeChanges()` で取得できる差分は `stepN(count)` と一致する。
+
 `snapshot()` は全セルの出力を1セル1バイトの `Uint8Array` として行優先で返す。全体の走査を要するため、描画時に呼び出す。連続実行には `stepN` を用いる。途中の値を記録する場合は1 tick ごとに観測する。
 
 開発版の `paddedSnapshot(target?)` は、65,536セルを超える回路で外周の入力を含む盤面のコピーを返す。配列の長さは `(width + 2) * (height + 2)`、セル `(x, y)` の添字は `y * (width + 2) + x` である。同じ長さの `Uint8Array` を指定すると、その配列に書き込んで返す。65,536セル以下の回路では `undefined` を返す。

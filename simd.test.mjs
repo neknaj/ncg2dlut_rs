@@ -7,6 +7,49 @@ import initSimd, {EventCircuit as Simd} from "./target/simd/events.js";
 await initScalar({module_or_path: await readFile(new URL("./dist/events_bg.wasm", import.meta.url))});
 await initSimd({module_or_path: await readFile(new URL("./target/simd/events_bg.wasm", import.meta.url))});
 
+for (const Engine of [Scalar, Simd]) {
+  test("sampled steps preserve every tick, held inputs, final state and pending changes", () => {
+    for (const [w,h] of [[1,1],[90,1],[257,256]]) {
+      const luts = new BigUint64Array(w*h);
+      luts.fill(0x2222222200000000n,0,w);
+      if (h>1) {
+        luts[w] = 0x00ff00ff00ff00ffn;
+        luts[w+1] = 0x00000000ffffffffn;
+      }
+      const a=new Engine(w,h,luts), b=new Engine(w,h,luts);
+      const points=Uint16Array.of(w,1,1,h,1,1,w,1);
+      try {
+        for (const n of [0,1,10,2,77,511,512,513,1025]) {
+          for (const grid of [a,b]) grid.setInput(8,1,n%2===1);
+          const expected=new Uint8Array(n*4);
+          for (let i=0;i<n;i++) {
+            b.stepN(1);
+            expected.set(b.getStates(points),4*i);
+          }
+          assert.deepEqual(a.stepSamples(n,points),expected);
+          assert.equal(a.tick,b.tick);
+          assert.deepEqual(a.snapshot(),b.snapshot());
+          assert.deepEqual(a.takeChanges(),b.takeChanges());
+        }
+      } finally { a.free(); b.free(); }
+    }
+  });
+  test("validate an entire sample batch before advancing", () => {
+    const a=new Engine(1,1,new BigUint64Array([15n]));
+    try {
+      const points=Uint16Array.of(1,1,1,1);
+      for (const n of [-1,1.5,NaN,Infinity,32769,65536]) assert.throws(()=>a.stepSamples(n,points));
+      assert.throws(()=>a.stepSamples(65536,new Uint16Array()));
+      for (const p of [[1],[1,1,1,2],[1,0],[0,1]]) assert.throws(()=>a.stepSamples(2,Uint16Array.from(p)));
+      assert.equal(a.tick,0n);
+      assert.equal(a.getState(1,1),0);
+      assert.equal(a.stepSamples(32768,points).length,65536);
+      assert.deepEqual(a.stepSamples(65535,new Uint16Array()),new Uint8Array());
+      assert.equal(a.tick,98303n);
+    } finally { a.free(); }
+  });
+}
+
 // Neither engine knows the other's state. Compare both the full output
 // and the view reconstructed by an incremental consumer.
 function compare(width, height, luts) {

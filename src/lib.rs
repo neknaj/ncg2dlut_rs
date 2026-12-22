@@ -89,10 +89,7 @@ impl EventCircuit {
 
     #[wasm_bindgen(js_name = stepN)]
     pub fn step_n(&mut self, count: f64) -> Result<(), String> {
-        if !(0.0..=u32::MAX as f64).contains(&count) || count.fract() != 0.0 {
-            return Err("tick count must be a nonnegative u32".into());
-        }
-        let count = count as u32;
+        let count = ticks(count)?;
         match &mut self.sim {
             Engine::Wires(sim) => {
                 for _ in 0..count {
@@ -109,6 +106,30 @@ impl EventCircuit {
         Ok(())
     }
 
+    /// Step with held boundary inputs. Return the four output bits of each
+    /// requested cell after each tick, in tick-major order. The complete
+    /// request is checked before the first step.
+    #[wasm_bindgen(js_name = stepSamples)]
+    pub fn step_samples(&mut self, count: f64, points: &[u16]) -> Result<Vec<u8>, String> {
+        let count = ticks(count)?;
+        let sites = self.sites(points)?;
+        if count > 65_535 || sites.len() > 65_536 / (count as usize).max(1) {
+            return Err("at most 65535 ticks and 65536 samples per batch".into());
+        }
+        let mut samples = Vec::with_capacity(count as usize * sites.len());
+        for _ in 0..count {
+            match &mut self.sim {
+                Engine::Wires(sim) => sim.step(),
+                Engine::Cells(sim) => sim.step(),
+            }
+            for &[x, y] in sites {
+                samples.push(self.read(u32::from(x), u32::from(y)));
+            }
+        }
+        self.ticks += u64::from(count);
+        Ok(samples)
+    }
+
     #[wasm_bindgen(js_name = getState)]
     pub fn get_state(&self, x: u32, y: u32) -> Result<u8, String> {
         self.check(x, y)?;
@@ -118,15 +139,11 @@ impl EventCircuit {
     /// Read 1-based (x, y) pairs in order, without consuming pending changes.
     #[wasm_bindgen(js_name = getStates)]
     pub fn get_states(&self, points: &[u16]) -> Result<Vec<u8>, String> {
-        let (sites, tail) = points.as_chunks::<2>();
-        if !tail.is_empty() {
-            return Err("expected (x, y) pairs".into());
-        }
-        let mut values = Vec::with_capacity(sites.len());
-        for &[x, y] in sites {
-            values.push(self.get_state(u32::from(x), u32::from(y))?);
-        }
-        Ok(values)
+        let sites = self.sites(points)?;
+        Ok(sites
+            .iter()
+            .map(|&[x, y]| self.read(u32::from(x), u32::from(y)))
+            .collect())
     }
 
     /// Copy the entire board including the held boundary inputs. The wire
@@ -174,7 +191,25 @@ impl EventCircuit {
     }
 }
 
+fn ticks(count: f64) -> Result<u32, String> {
+    if !(0.0..=u32::MAX as f64).contains(&count) || count.fract() != 0.0 {
+        return Err("tick count must be a nonnegative u32".into());
+    }
+    Ok(count as u32)
+}
+
 impl EventCircuit {
+    fn sites<'a>(&self, points: &'a [u16]) -> Result<&'a [[u16; 2]], String> {
+        let (sites, tail) = points.as_chunks::<2>();
+        if !tail.is_empty() {
+            return Err("expected (x, y) pairs".into());
+        }
+        for &[x, y] in sites {
+            self.check(u32::from(x), u32::from(y))?;
+        }
+        Ok(sites)
+    }
+
     fn check(&self, x: u32, y: u32) -> Result<(), String> {
         if x == 0 || y == 0 || x > self.width || y > self.height {
             return Err("outside grid".into());
