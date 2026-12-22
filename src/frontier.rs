@@ -3,6 +3,9 @@
 
 use crate::{E, N, S, W};
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod simd;
+
 const LOW_NIBBLES: u64 = u64::from_le_bytes([15; 8]);
 
 struct Bits {
@@ -88,6 +91,8 @@ pub struct Frontier {
     scan_limit: usize,
     dense: bool,
     full_dirty: bool,
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    scan: simd::Scan,
 }
 
 // Convert a padded index to the LUT index and 1-based column.
@@ -142,6 +147,8 @@ impl Frontier {
             scan_limit,
             dense: initial > scan_limit,
             full_dirty: false,
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            scan: simd::Scan::default(),
         }
     }
 
@@ -214,6 +221,24 @@ impl Frontier {
     fn step_dense(&mut self) {
         let width = self.width;
         let stride = width + 2;
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if let Some((changed, old)) = self.scan.step(width, &self.luts, &mut self.state) {
+            self.dense = changed > self.scan_limit;
+            self.full_dirty |= self.dense;
+            if !self.dense && changed != 0 {
+                // Both ghost layers are identical. A changed index is
+                // always an interior cell in the padded coordinate space.
+                for (p, (&a, &b)) in old.iter().zip(&self.state).enumerate() {
+                    let delta = a ^ b;
+                    if delta != 0 {
+                        self.dirty.insert(p);
+                        self.active
+                            .neighbors(p, p % stride, delta, stride, old.len());
+                    }
+                }
+            }
+            return;
+        }
         let mut changed_edges = 0;
         // Stage in the high nibble. Every read still uses the low nibble,
         // including reads of the previous row and the preceding block.

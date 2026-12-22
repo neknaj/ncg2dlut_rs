@@ -20,7 +20,8 @@
   },
   "scripts": {
     "build": "node build.mjs",
+    "build:simd": "node build.mjs --simd",
     "prepack": "npm run build",
-    "test": "cargo test --locked && npm run build && node --test test.mjs"
+    "test": "cargo test --locked && npm run build && npm run build:simd && node --test test.mjs simd.test.mjs"
   }
 }
