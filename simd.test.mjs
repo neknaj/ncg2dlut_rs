@@ -206,12 +206,44 @@ test("a padded snapshot is a transferable copy with four independent input edges
   }
 });
 
-test("more than 4096 unique groups use the scalar scan", () => {
-  compare(256,257,tables(256*257));
+test("direct SIMD groups match scalar rows on both sides of the palette limit", () => {
+  for (const [w,h] of [[256,256],[256,257],[257,257],[259,257],[31,4097]])
+    compare(w,h,tables(w*h));
 });
 
 test("partial rows stay correct when only the complete vectors fit the palette", () => {
   compare(25,3000,tables(25*3000));
+});
+
+test("direct SIMD rows can return to sparse updates with the original LUTs", () => {
+  const w=259,h=257, luts=tables(w*h);
+  // Tick 1 raises all four outputs. Tick 2 leaves only the north
+  // output HIGH. On tick 3 the bottom row alone sees input zero.
+  for (let i=0;i<luts.length;i++) {
+    const x=i%w, y=Math.floor(i/w);
+    const mask=(y>0?1:0)|(x<w-1?2:0)|(y<h-1?4:0)|(x>0?8:0);
+    const shift=BigInt(4*mask);
+    luts[i]=(luts[i]&~(15n<<shift)&~(15n<<16n))|(1n<<shift)|(1n<<16n)|15n;
+  }
+  const a=new Scalar(w,h,luts), b=new Simd(w,h,luts);
+  try {
+    for(const sim of [a,b]) {
+      sim.stepN(2);
+      assert.equal(sim.takeChanges(),undefined);
+      assert(sim.snapshot().every(v=>v===1));
+      sim.stepN(1);
+      assert.equal(sim.takeChanges().length,w);
+      assert.deepEqual(sim.snapshot(),new Uint8Array(w*h).fill(1).fill(15,w*(h-1)));
+    }
+    for(let i=0;i<12;i++) {
+      for (const sim of [a,b]) {
+        sim.setInput(4, w-i, true);
+        sim.stepN(1);
+      }
+      assert.deepEqual(b.takeChanges(),a.takeChanges());
+      assert.deepEqual(b.snapshot(),a.snapshot());
+    }
+  } finally { a.free(); b.free(); }
 });
 
 test("full scans stop counting only after the changed-edge threshold", () => {
