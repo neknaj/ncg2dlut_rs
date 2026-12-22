@@ -132,6 +132,11 @@ function compare(width, height, luts) {
       }
       const expected = engines[0].snapshot();
       assert.deepEqual(engines[1].snapshot(), expected);
+      const flags = engines[1].activeRows();
+      if (flags) {
+        assert.deepEqual(flags, Uint8Array.from({length:height}, (_,y)=>
+          Number(expected.subarray(y*width,(y+1)*width).some(Boolean))));
+      }
       const points = Uint16Array.of(width,height,1,1,width,1,1,height);
       assert.deepEqual(engines[1].getStates(points),
         Uint8Array.of(expected.at(-1),expected[0],expected[width-1],expected.at(-width)));
@@ -165,6 +170,60 @@ test("SIMD rows, partial rows, held inputs and pending updates", () => {
 
 test("each partial vector matches the scalar engine at both row boundaries", () => {
   for (let w=17;w<32;w++) compare(w,33,tables(w*33));
+});
+
+test("active rows exclude ghosts and preserve the pending changes", () => {
+  for (const Engine of [Scalar, Simd]) {
+    const wire=new Engine(1,1,new BigUint64Array(1));
+    try { assert.equal(wire.activeRows(),undefined); } finally { wire.free(); }
+    for (const w of [9,63,64,65,129,256,257]) {
+      const h=Math.floor(65536/w)+1;
+      const luts=new BigUint64Array(w*h);
+      for (let y=0;y<h;y+=2) {
+        const x=(w-1-(y/2)%w);
+        luts[y*w+x]=0x1111111111111111n<<BigInt((y/2)%4);
+      }
+      const circuit=new Engine(w,h,luts);
+      try {
+        circuit.setInput(1,1,true);
+        circuit.setInput(2,2,true);
+        circuit.setInput(4,w,true);
+        circuit.setInput(8,h,true);
+        assert.deepEqual(circuit.activeRows(),new Uint8Array(h));
+        circuit.stepN(1);
+        const expected=Uint8Array.from({length:h},(_,y)=>1-(y%2));
+        const rows=circuit.activeRows();
+        assert.deepEqual(rows,expected);
+        rows.fill(0);
+        assert.deepEqual(circuit.activeRows(),expected);
+        assert.equal(circuit.takeChanges().length,Math.ceil(h/2));
+        assert.equal(circuit.takeChanges().length,0);
+      } finally { circuit.free(); }
+    }
+  }
+});
+
+test("dense SIMD row summaries include the right-aligned and single-cell tails", () => {
+  for (const w of [64,65,66,79,257]) {
+    const h=24, luts=new BigUint64Array(w*h);
+    for (let y=0;y<h;y+=3) {
+      // One oscillating row, one with a single HIGH at its last cell,
+      // and one LOW row. The first row keeps the dense scheduler busy.
+      for (let x=0;x+1<w;x+=2) {
+        luts[y*w+x]=0x00ff00ff00ff00ffn;
+        luts[y*w+x+1]=0x00000000ffffffffn;
+      }
+      luts[(y+2)*w-1]=0x1111111111111111n;
+    }
+    const sim=new Simd(w,h,luts);
+    try {
+      for (let t=1;t<=8;t++) {
+        sim.stepN(1);
+        assert.deepEqual(sim.activeRows(),Uint8Array.from({length:h},(_,y)=>
+          y%3===0 ? t%2 : Number(y%3===1)));
+      }
+    } finally { sim.free(); }
+  }
 });
 
 test("a padded snapshot is a transferable copy with four independent input edges", () => {

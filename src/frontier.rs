@@ -354,6 +354,29 @@ impl Frontier {
         &self.state
     }
 
+    pub fn active_rows(&self) -> Vec<u8> {
+        // A dense SIMD step already saw every interior cell. After sparse
+        // updates those flags could be stale, so inspect the current state.
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if self.dense
+            && let Some(flags) = self.scan.active_rows()
+        {
+            return flags.to_vec();
+        }
+        let stride = self.width + 2;
+        self.state[stride..self.state.len() - stride]
+            .chunks_exact(stride)
+            .map(|padded| {
+                let row = &padded[1..stride - 1];
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                let on = simd::row_active(row);
+                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+                let on = row.iter().any(|&v| v != 0);
+                u8::from(on)
+            })
+            .collect()
+    }
+
     pub fn snapshot(&self) -> Vec<u8> {
         let mut cells = Vec::with_capacity(self.luts.len());
         let stride = self.width + 2;

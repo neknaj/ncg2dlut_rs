@@ -158,6 +158,16 @@ impl EventCircuit {
         Ok(Some(output))
     }
 
+    /// One byte per interior row, set when any output is HIGH. Like
+    /// paddedSnapshot, this returns undefined for the wire engine.
+    #[wasm_bindgen(js_name = activeRows)]
+    pub fn active_rows(&self) -> Option<Vec<u8>> {
+        match &self.sim {
+            Engine::Cells(sim) => Some(sim.active_rows()),
+            Engine::Wires(_) => None,
+        }
+    }
+
     /// Read only when a frame is needed. No padding.
     pub fn snapshot(&self) -> Vec<u8> {
         if let Engine::Cells(sim) = &self.sim {

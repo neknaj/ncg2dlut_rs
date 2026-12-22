@@ -30,11 +30,19 @@ pub(super) struct Plan {
     palette: Option<Palette>,
     tail_mask: v128,
     next: Vec<u8>,
+    active_rows: Vec<u8>,
 }
 
 // A single busy tick is common on startup, even on a quiet board.
 // Construct tables only when the scheduler requests another full scan.
 impl Scan {
+    pub(super) fn active_rows(&self) -> Option<&[u8]> {
+        match self {
+            Self::Packed(plan) => Some(&plan.active_rows),
+            _ => None,
+        }
+    }
+
     pub(super) fn step(
         &mut self,
         width: usize,
@@ -67,6 +75,18 @@ fn load(bytes: &[u8]) -> v128 {
     let bytes = &bytes[..LANES];
     // SAFETY: the slice contains 16 bytes, and v128_load permits byte alignment.
     unsafe { v128_load(bytes.as_ptr().cast()) }
+}
+
+pub(super) fn row_active(row: &[u8]) -> bool {
+    let (blocks, tail) = row.as_chunks::<64>();
+    for block in blocks {
+        let a = v128_or(load(block), load(&block[16..]));
+        let b = v128_or(load(&block[32..]), load(&block[48..]));
+        if v128_any_true(v128_or(a, b)) {
+            return true;
+        }
+    }
+    tail.iter().any(|&v| v != 0)
 }
 
 #[inline]
@@ -124,8 +144,9 @@ fn advance_row<const COUNT: bool>(
     row: &[u8],
     below: &[u8],
     dst: &mut [u8],
-) -> usize {
+) -> (usize, v128) {
     let mut changed = 0;
+    let mut outputs = i8x16_splat(0);
     for (block, tables) in blocks.enumerate() {
         let x = block * LANES;
         let new = select(
@@ -139,9 +160,12 @@ fn advance_row<const COUNT: bool>(
             let diff = v128_xor(new, load(&row[x + 1..]));
             changed += count_edges(diff);
         }
+        // Only the presence of a HIGH output matters for the overview.
+        // Reduce once per row, keeping the accumulator in a vector register.
+        outputs = v128_or(outputs, new);
         store(&mut dst[x + 1..], new);
     }
-    changed
+    (changed, outputs)
 }
 
 impl Palette {
@@ -208,6 +232,7 @@ impl Plan {
         mask[..LANES - width % LANES].fill(0);
         Some(Self {
             palette: Palette::build(width, luts),
+            active_rows: vec![0; luts.len() / width],
             tail_mask: load(&mask),
             next,
         })
@@ -228,7 +253,7 @@ impl Plan {
                 width,
                 luts,
                 state,
-                &mut self.next,
+                (&mut self.next, &mut self.active_rows),
                 self.tail_mask,
                 scan_limit,
             )
@@ -241,7 +266,7 @@ impl Plan {
                 width,
                 luts,
                 state,
-                &mut self.next,
+                (&mut self.next, &mut self.active_rows),
                 self.tail_mask,
                 scan_limit,
             )
@@ -256,7 +281,7 @@ fn advance_rows<'a, T: Borrow<Group>>(
     width: usize,
     luts: &[u64],
     state: &[u8],
-    next: &mut [u8],
+    (next, active_rows): (&mut [u8], &mut [u8]),
     tail_mask: v128,
     scan_limit: usize,
 ) -> usize {
@@ -273,11 +298,13 @@ fn advance_rows<'a, T: Borrow<Group>>(
         let dst = &mut next[start..start + stride];
         dst[0] = row[0];
         dst[width + 1] = row[width + 1];
-        if changed <= scan_limit {
-            changed += advance_row::<true>(tables, above, row, below, dst);
+        let (count, outputs) = if changed <= scan_limit {
+            advance_row::<true>(tables, above, row, below, dst)
         } else {
-            advance_row::<false>(tables, above, row, below, dst);
-        }
+            advance_row::<false>(tables, above, row, below, dst)
+        };
+        changed += count;
+        let mut active = v128_any_true(outputs);
         if width % LANES > 1 {
             // A palette can cover all complete groups but run out of room
             // for the right-aligned groups alone.
@@ -302,13 +329,16 @@ fn advance_rows<'a, T: Borrow<Group>>(
                 let diff = v128_xor(new, load(&row[x + 1..]));
                 changed += count_edges(v128_and(diff, tail_mask));
             }
+            active |= v128_any_true(new);
             store(&mut dst[x + 1..], new);
         } else if width % LANES == 1 {
             let x = width - 1;
             let new = evaluate(luts[y * width + x], above[x], row[x + 2], below[x], row[x]);
             changed += (new ^ row[x + 1]).count_ones() as usize;
+            active |= new != 0;
             dst[x + 1] = new;
         }
+        active_rows[y] = u8::from(active);
     }
     changed
 }
