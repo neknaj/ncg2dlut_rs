@@ -137,6 +137,18 @@ impl EventCircuit {
             .collect())
     }
 
+    /// True only when the next two ticks with unchanged inputs are
+    /// known to reproduce the entire current board. This read leaves
+    /// the sample history and pending change set intact.
+    #[wasm_bindgen(js_name = repeatsAfterTwo)]
+    pub fn repeats_after_two(&self) -> bool {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if let Engine::Cells(sim) = &self.sim {
+            return sim.repeats_after_two();
+        }
+        false
+    }
+
     /// Copy the entire board including the held boundary inputs. The wire
     /// engine has no padded state and returns undefined.
     #[wasm_bindgen(js_name = paddedSnapshot)]

@@ -58,6 +58,10 @@ impl Scan {
         }
     }
 
+    pub(super) fn repeats_after_two(&self) -> bool {
+        matches!(self, Self::Packed(plan) if matches!(plan.history, History::Alternating(_)))
+    }
+
     pub(super) fn active_rows(&self) -> Option<&[u8]> {
         match self {
             Self::Packed(plan) => Some(&plan.active_rows),

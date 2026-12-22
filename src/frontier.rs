@@ -219,6 +219,11 @@ impl Frontier {
         }
     }
 
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    pub fn repeats_after_two(&self) -> bool {
+        self.dense && self.scan.repeats_after_two()
+    }
+
     pub fn get(&self, x: usize, y: usize) -> u8 {
         self.state[y * (self.width + 2) + x]
     }

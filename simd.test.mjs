@@ -249,11 +249,40 @@ test("a four-tick oscillator at the very end prevents two-tick reuse", () => {
       // Cover repeated attempts, including the saved mismatch.
       for (let t=0;t<273;t++) {
         sim.stepN(1);
+        assert.equal(sim.repeatsAfterTwo(),false);
         assert.equal(sim.getState(w,h-1),[15,15,0,0][t%4]);
         assert.equal(sim.getState(w,h),[0,15,15,0][t%4]);
       }
     } finally { sim.free(); }
   }
+});
+
+test("two-tick confirmation covers both phases and expires on an input edge", () => {
+  const w=64,h=31;
+  const luts=togglers(w,h);
+  const sim=new Simd(w,h,luts);
+  try {
+    assert.equal(sim.repeatsAfterTwo(),false);
+    sim.stepN(12);
+    assert.equal(sim.repeatsAfterTwo(),true);
+    const first=sim.paddedSnapshot();
+    sim.stepN(1);
+    const second=sim.paddedSnapshot();
+    assert.notDeepEqual(first,second);
+    assert.equal(sim.repeatsAfterTwo(),true);
+    sim.setInput(8,h,false);
+    assert.equal(sim.repeatsAfterTwo(),true);
+    sim.stepN(1);
+    assert.deepEqual(sim.paddedSnapshot(),first);
+    assert.equal(sim.takeChanges(),undefined);
+    assert.deepEqual(sim.takeChanges(),new Uint32Array());
+    sim.setInput(8,h,true);
+    assert.equal(sim.repeatsAfterTwo(),false);
+    sim.stepN(12);
+    assert.equal(sim.repeatsAfterTwo(),true);
+    sim.setInput(8,h,false);
+    assert.equal(sim.repeatsAfterTwo(),false);
+  } finally { sim.free(); }
 });
 
 test("repeated dense frames preserve every sample and react to input changes", () => {
