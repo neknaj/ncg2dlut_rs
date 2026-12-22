@@ -8,6 +8,70 @@ await initScalar({module_or_path: await readFile(new URL("./dist/events_bg.wasm"
 await initSimd({module_or_path: await readFile(new URL("./target/simd/events_bg.wasm", import.meta.url))});
 
 for (const Engine of [Scalar, Simd]) {
+  test("choose a scheduler from activity, not occupancy alone", () => {
+    const n=65536;
+    const luts=new BigUint64Array(n);
+    for (const dense of [false,true]) {
+      for (let i=0; i<n; i++) luts[i]=dense
+        ? i%2 ? 0x00000000ffffffffn : 0x00ff00ff00ff00ffn
+        : 0xffffffffffffffffn;
+      const sim=new Engine(256,256,luts);
+      try {
+        assert.equal(!!sim.paddedSnapshot(),dense);
+        sim.stepN(2);
+        assert.equal(sim.snapshot().every(v=>v===(dense?0:15)),true);
+      } finally { sim.free(); }
+    }
+  });
+
+  test("switch after sustained activity without losing pulses in either direction", () => {
+    const w=256, h=3;
+    const luts=new BigUint64Array(w*h);
+    // Top row oscillates only when the corresponding top pins are HIGH.
+    // The other two rows carry long pulses in opposite directions.
+    for (let x=0;x<w;x++) for (let i=1;i<16;i+=2)
+      if (!(i & (x%2 ? 8 : 2))) luts[x]|=15n<<BigInt(4*i);
+    luts.fill(0x2222222200000000n,w,2*w);
+    luts.fill(0x8800880088008800n,2*w);
+    const sim=new Engine(w,h,luts);
+    const pulse=t=>Number((t%7)===0 || (t%13)<3);
+    const train=t=>Number((t%5)===0 || (t%11)>8);
+    const start=305;
+    try {
+      for (let t=0;t<start;t++) {
+        sim.setInput(8,2,!!pulse(t));
+        sim.setInput(2,3,!!train(t));
+        sim.stepN(1);
+      }
+      assert.equal(sim.paddedSnapshot(),undefined);
+      for (let x=1;x<=w;x++) sim.setInput(1,x,true);
+      sim.setInput(8,2,true);
+      sim.setInput(2,3,false);
+      sim.stepN(3);
+      assert.equal(sim.paddedSnapshot(),undefined);
+      const points=Uint16Array.of(1,1,w,1,w,2,1,3);
+      const observed=sim.stepSamples(9,points);
+      for (let j=0;j<9;j++) {
+        const t=start+4+j-w, high=j%2 ? 15 : 0;
+        assert.deepEqual(observed.slice(4*j,4*j+4),Uint8Array.of(high,high,2*pulse(t),8*train(t)));
+      }
+      const padded=sim.paddedSnapshot();
+      assert.equal(padded[1],4);
+      assert.equal(padded[2*(w+2)],2);
+      assert.equal(sim.takeChanges(),undefined);
+      assert.equal(sim.tick,BigInt(start+12));
+      for (let k=12;k<=w+2;k++) {
+        const state=sim.snapshot();
+        for (let i=0;i<w;i++) {
+          assert.equal(state[i],k%2?15:0);
+          assert.equal(state[w+i],i<k ? 2 : 2*pulse(start+k-1-i));
+          assert.equal(state[3*w-1-i],i<k ? 0 : 8*train(start+k-1-i));
+        }
+        sim.stepN(1);
+      }
+    } finally {sim.free();}
+  });
+
   test("sampled steps preserve every tick, held inputs, final state and pending changes", () => {
     for (const [w,h] of [[1,1],[90,1],[257,256]]) {
       const luts = new BigUint64Array(w*h);

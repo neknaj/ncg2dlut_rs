@@ -17,6 +17,7 @@ pub struct EventCircuit {
     width: u32,
     height: u32,
     ticks: u64,
+    busy: u8,
 }
 
 #[wasm_bindgen]
@@ -30,12 +31,13 @@ impl EventCircuit {
         {
             return Err("invalid grid dimensions or LUT count".into());
         }
-        if luts.len() > 65_536 {
+        if luts.len() > 65_536 || Frontier::starts_dense(width as usize, &luts) {
             return Ok(Self {
                 sim: Engine::Cells(Frontier::new(width as usize, luts)),
                 width,
                 height,
                 ticks: 0,
+                busy: 0,
             });
         }
         let mut g = Grid::new();
@@ -60,6 +62,7 @@ impl EventCircuit {
             width,
             height,
             ticks: 0,
+            busy: 0,
         })
     }
 
@@ -90,17 +93,8 @@ impl EventCircuit {
     #[wasm_bindgen(js_name = stepN)]
     pub fn step_n(&mut self, count: f64) -> Result<(), String> {
         let count = ticks(count)?;
-        match &mut self.sim {
-            Engine::Wires(sim) => {
-                for _ in 0..count {
-                    sim.step();
-                }
-            }
-            Engine::Cells(sim) => {
-                for _ in 0..count {
-                    sim.step();
-                }
-            }
+        for _ in 0..count {
+            self.step();
         }
         self.ticks += u64::from(count);
         Ok(())
@@ -118,10 +112,7 @@ impl EventCircuit {
         }
         let mut samples = Vec::with_capacity(count as usize * sites.len());
         for _ in 0..count {
-            match &mut self.sim {
-                Engine::Wires(sim) => sim.step(),
-                Engine::Cells(sim) => sim.step(),
-            }
+            self.step();
             for &[x, y] in sites {
                 samples.push(self.read(u32::from(x), u32::from(y)));
             }
@@ -199,6 +190,27 @@ fn ticks(count: f64) -> Result<u32, String> {
 }
 
 impl EventCircuit {
+    #[inline]
+    fn step(&mut self) {
+        match &mut self.sim {
+            Engine::Cells(sim) => sim.step(),
+            Engine::Wires(sim) => {
+                let work = sim.step();
+                let area = (self.width * self.height) as usize;
+                if area >= 16 && work > area / 5 {
+                    self.busy += 1;
+                    if self.busy >= 4 {
+                        let (luts, state) = sim.materialize();
+                        self.sim =
+                            Engine::Cells(Frontier::resume(self.width as usize, luts, state));
+                    }
+                } else {
+                    self.busy = 0;
+                }
+            }
+        }
+    }
+
     fn sites<'a>(&self, points: &'a [u16]) -> Result<&'a [[u16; 2]], String> {
         let (sites, tail) = points.as_chunks::<2>();
         if !tail.is_empty() {

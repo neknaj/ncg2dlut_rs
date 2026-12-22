@@ -117,6 +117,52 @@ fn evaluate(lut: u64, above: u8, right: u8, below: u8, left: u8) -> u8 {
 }
 
 impl Frontier {
+    // Estimate activity over the first two steps with LOW external inputs.
+    // A board of constants changes only once. Avoid compiling a large event
+    // graph for oscillators which already require whole-board scans.
+    pub fn starts_dense(width: usize, luts: &[u64]) -> bool {
+        let n = luts.len();
+        let threshold = n / 5;
+        if n < 16
+            || luts
+                .iter()
+                .filter(|&&lut| lut & 15 != 0)
+                .nth(threshold)
+                .is_none()
+        {
+            return false;
+        }
+        let mut changed = 0;
+        for (i, &lut) in luts.iter().enumerate() {
+            let x = i % width;
+            let above = if i >= width { luts[i - width] as u8 } else { 0 };
+            let right = if x + 1 < width { luts[i + 1] as u8 } else { 0 };
+            let below = if i + width < n {
+                luts[i + width] as u8
+            } else {
+                0
+            };
+            let left = if x != 0 { luts[i - 1] as u8 } else { 0 };
+            if evaluate(lut, above, right, below, left) != lut as u8 & 15 {
+                changed += 1;
+                if changed > threshold {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn resume(width: usize, luts: Box<[u64]>, state: Vec<u8>) -> Self {
+        let mut sim = Self::new(width, luts);
+        sim.state = state;
+        // The next update reads all neighbors, including in-flight inputs.
+        // A delta consumer may still hold an older wire-engine snapshot.
+        sim.dense = true;
+        sim.full_dirty = true;
+        sim
+    }
+
     pub fn new(width: usize, luts: Box<[u64]>) -> Self {
         let n = luts.len();
         let stride = width + 2;

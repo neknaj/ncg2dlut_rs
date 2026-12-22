@@ -33,9 +33,29 @@ impl Events {
             self.sim.tick,
         )
     }
-    pub(crate) fn step(&mut self) {
-        self.wheel.step(self.sim.tick);
+    pub(crate) fn step(&mut self) -> usize {
+        let work = self.wheel.step(self.sim.tick);
         self.sim.tick += 1;
+        work
+    }
+
+    /// Recover the simultaneous state, including any pulses partway
+    /// along collapsed wires. The simulated ghost cells hold live inputs.
+    pub(crate) fn materialize(&self) -> (Box<[u64]>, Vec<u8>) {
+        let sim = &self.sim;
+        let mut state = sim.state.clone();
+        let mut luts = Vec::with_capacity(sim.w * sim.h);
+        for y in 1..=sim.h {
+            let first = y * sim.stride + 1;
+            luts.extend_from_slice(&sim.luts[first..first + sim.w]);
+            for (x, value) in state[first..first + sim.w].iter_mut().enumerate() {
+                let base = 4 * (first + x);
+                *value = (0..4).fold(0, |v, d| {
+                    v | (u8::from(self.wheel.bit(base + d, sim.tick)) << d)
+                });
+            }
+        }
+        (luts.into_boxed_slice(), state)
     }
 }
 
@@ -216,7 +236,7 @@ impl Wheel {
         let h = &self.hist[r];
         h.partition_point(|&x| x <= time - d as u64) % 2 != 0
     }
-    fn step(&mut self, t: u64) {
+    fn step(&mut self, t: u64) -> usize {
         // Bit 4 marks a node already queued for this tick.
         let slot = &mut self.slots[t as usize & self.mask];
         for &v in slot.local[..slot.used].iter().chain(slot.extra.iter()) {
@@ -229,6 +249,7 @@ impl Wheel {
         }
         slot.used = 0;
         slot.extra.clear();
+        let work = self.work.len();
         while let Some(i) = self.work.pop() {
             let n = &mut self.nodes[i];
             n.x &= 15;
@@ -239,6 +260,7 @@ impl Wheel {
                 self.emit(i, delta, t + 1);
             }
         }
+        work
     }
 }
 #[derive(Clone, Default)]
