@@ -4,7 +4,6 @@
 
 use super::{E, N, S, W, evaluate};
 use std::arch::wasm32::*;
-use std::borrow::Borrow;
 use std::collections::HashMap;
 
 const LANES: usize = 16;
@@ -20,8 +19,13 @@ pub(super) enum Scan {
     Packed(Plan),
 }
 
+enum Tables {
+    Affine(Vec<Affine>),
+    General(Vec<Group>),
+}
+
 struct Palette {
-    groups: Vec<Group>,
+    tables: Tables,
     indices: Vec<u16>,
     body_len: usize,
 }
@@ -129,6 +133,69 @@ fn select(tables: &Group, above: v128, right: v128, below: v128, left: v128) -> 
     v128_and(v128_bitselect(u16x8_shr(byte, 4), byte, n), u8x16_splat(15))
 }
 
+// Each lane has its own 4-output function. For an affine function the
+// effect of toggling one input bit is independent of the other three.
+// Use an affine form only if it reproduces all 16 entries in every lane.
+struct Affine {
+    base: v128,
+    delta: [v128; 4],
+}
+
+impl Affine {
+    fn compile(group: &Group) -> Option<Self> {
+        let value = |i: usize| {
+            let pair = group[i / 2];
+            let output = if i & 1 == 0 { pair } else { u16x8_shr(pair, 4) };
+            v128_and(output, u8x16_splat(15))
+        };
+        let base = value(0);
+        let delta = std::array::from_fn(|bit| v128_xor(base, value(1 << bit)));
+        for input in 1..16 {
+            let mut expected = base;
+            for (bit, &coefficient) in delta.iter().enumerate() {
+                if input & (1 << bit) != 0 {
+                    expected = v128_xor(expected, coefficient);
+                }
+            }
+            if v128_any_true(v128_xor(expected, value(input))) {
+                return None;
+            }
+        }
+        Some(Self { base, delta })
+    }
+}
+
+trait Block {
+    fn apply(&self, above: v128, right: v128, below: v128, left: v128) -> v128;
+}
+
+impl<T: Block> Block for &T {
+    #[inline]
+    fn apply(&self, above: v128, right: v128, below: v128, left: v128) -> v128 {
+        (**self).apply(above, right, below, left)
+    }
+}
+
+impl Block for Affine {
+    #[inline]
+    fn apply(&self, above: v128, right: v128, below: v128, left: v128) -> v128 {
+        let term = |input, bit, coefficient| {
+            let absent = u8x16_eq(v128_and(input, u8x16_splat(bit)), u8x16_splat(0));
+            v128_andnot(coefficient, absent)
+        };
+        let ns = v128_xor(term(above, S, self.delta[0]), term(below, N, self.delta[2]));
+        let ew = v128_xor(term(right, W, self.delta[1]), term(left, E, self.delta[3]));
+        v128_xor(self.base, v128_xor(ns, ew))
+    }
+}
+
+impl Block for Group {
+    #[inline]
+    fn apply(&self, above: v128, right: v128, below: v128, left: v128) -> v128 {
+        select(self, above, right, below, left)
+    }
+}
+
 #[inline]
 fn count_edges(diff: v128) -> usize {
     (i64x2_extract_lane::<0>(diff).count_ones() + i64x2_extract_lane::<1>(diff).count_ones())
@@ -139,7 +206,7 @@ fn count_edges(diff: v128) -> usize {
 // the remaining rows need only compute the new state.
 #[inline]
 fn advance_row<const COUNT: bool>(
-    blocks: impl Iterator<Item = impl Borrow<Group>>,
+    blocks: impl Iterator<Item = impl Block>,
     above: &[u8],
     row: &[u8],
     below: &[u8],
@@ -149,8 +216,7 @@ fn advance_row<const COUNT: bool>(
     let mut outputs = i8x16_splat(0);
     for (block, tables) in blocks.enumerate() {
         let x = block * LANES;
-        let new = select(
-            tables.borrow(),
+        let new = tables.apply(
             load(&above[x..]),
             load(&row[x + 2..]),
             load(&below[x..]),
@@ -210,8 +276,18 @@ impl Palette {
             previous = Some((tables, id));
             indices.push(id);
         }
+        // Choose one representation for the whole palette. The per-block
+        // loop is monomorphized, with no dispatch on individual indices.
+        let tables = match groups
+            .iter()
+            .map(Affine::compile)
+            .collect::<Option<Vec<_>>>()
+        {
+            Some(compact) => Tables::Affine(compact),
+            None => Tables::General(groups),
+        };
         Some(Self {
-            groups,
+            tables,
             indices,
             body_len,
         })
@@ -243,20 +319,27 @@ impl Plan {
         // LUTs but millions of distinct horizontal groups.
         if let Some(palette) = &self.palette {
             let (body, tails) = palette.indices.split_at(palette.body_len);
-            let group = |&id: &u16| &palette.groups[id as usize];
-            let rows = body
-                .chunks_exact(width / LANES)
-                .enumerate()
-                .map(|(y, ids)| (ids.iter().map(group), tails.get(y).map(group)));
-            advance_rows(
-                rows,
-                width,
-                luts,
-                state,
-                (&mut self.next, &mut self.active_rows),
-                self.tail_mask,
-                scan_limit,
-            )
+            let output = (self.next.as_mut_slice(), self.active_rows.as_mut_slice());
+            match &palette.tables {
+                Tables::Affine(groups) => advance_rows(
+                    cached_rows(groups, body, tails, width),
+                    width,
+                    luts,
+                    state,
+                    output,
+                    self.tail_mask,
+                    scan_limit,
+                ),
+                Tables::General(groups) => advance_rows(
+                    cached_rows(groups, body, tails, width),
+                    width,
+                    luts,
+                    state,
+                    output,
+                    self.tail_mask,
+                    scan_limit,
+                ),
+            }
         } else {
             let rows = luts
                 .chunks_exact(width)
@@ -274,10 +357,22 @@ impl Plan {
     }
 }
 
+fn cached_rows<'a, T>(
+    groups: &'a [T],
+    body: &'a [u16],
+    tails: &'a [u16],
+    width: usize,
+) -> impl Iterator<Item = (impl Iterator<Item = &'a T>, Option<&'a T>)> {
+    let group = |&id: &u16| &groups[id as usize];
+    body.chunks_exact(width / LANES)
+        .enumerate()
+        .map(move |(y, ids)| (ids.iter().map(group), tails.get(y).map(group)))
+}
+
 // The count is exact up to scan_limit. Above it the scheduler only
 // needs to distinguish a full scan from sparse updates.
-fn advance_rows<'a, T: Borrow<Group>>(
-    rows: impl Iterator<Item = (impl Iterator<Item = T>, Option<&'a Group>)>,
+fn advance_rows<T: Block>(
+    rows: impl Iterator<Item = (impl Iterator<Item = T>, Option<T>)>,
     width: usize,
     luts: &[u64],
     state: &[u8],
@@ -308,23 +403,20 @@ fn advance_rows<'a, T: Borrow<Group>>(
         if width % LANES > 1 {
             // A palette can cover all complete groups but run out of room
             // for the right-aligned groups alone.
-            let fallback;
-            let tables = match tail {
-                Some(cached) => cached,
-                None => {
-                    fallback = transpose(luts[y * width..(y + 1) * width].last_chunk().unwrap());
-                    &fallback
-                }
-            };
             // Both writes in the overlap read the same previous tick.
             let x = width - LANES;
-            let new = select(
-                tables,
-                load(&above[x..]),
-                load(&row[x + 2..]),
-                load(&below[x..]),
-                load(&row[x..]),
-            );
+            let n = load(&above[x..]);
+            let e = load(&row[x + 2..]);
+            let s = load(&below[x..]);
+            let w = load(&row[x..]);
+            let new = match tail {
+                Some(cached) => cached.apply(n, e, s, w),
+                None => {
+                    let fallback =
+                        transpose(luts[y * width..(y + 1) * width].last_chunk().unwrap());
+                    fallback.apply(n, e, s, w)
+                }
+            };
             if changed <= scan_limit {
                 let diff = v128_xor(new, load(&row[x + 1..]));
                 changed += count_edges(v128_and(diff, tail_mask));

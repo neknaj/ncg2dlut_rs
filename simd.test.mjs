@@ -172,6 +172,31 @@ test("each partial vector matches the scalar engine at both row boundaries", () 
   for (let w=17;w<32;w++) compare(w,33,tables(w*33));
 });
 
+test("affine forms and a single nonlinear entry match scalar LUTs", () => {
+  for (const w of [64,65,79,257]) {
+    const h=Math.floor(65536/w)+1, luts=new BigUint64Array(w*h);
+    // Vary the constant and all four coefficients across SIMD lanes.
+    for (let i=0;i<128;i++) {
+      let table=0n;
+      const coefficients=[i&15,(i>>2)&15,15-(i&15),((i+5)*7)&15];
+      for (let input=0;input<16;input++) {
+        let value=(i*13)&15;
+        for (const [bit,m] of coefficients.entries()) if (input & (1<<bit)) value^=m;
+        table|=BigInt(value)<<BigInt(input*4);
+      }
+      luts[i]=table;
+    }
+    for (let i=128;i<luts.length;i++) luts[i]=luts[i%128];
+    compare(w,h,luts);
+  }
+  // The missing high nibble is the only evidence against a constant
+  // function. Its four neighbours all drive HIGH on the first tick.
+  const w=260,h=257;
+  const luts=new BigUint64Array(w*h).fill(0xffffffffffffffffn);
+  luts[2*w+w-2]=0x0fffffffffffffffn;
+  compare(w,h,luts);
+});
+
 test("active rows exclude ghosts and preserve the pending changes", () => {
   for (const Engine of [Scalar, Simd]) {
     const wire=new Engine(1,1,new BigUint64Array(1));
