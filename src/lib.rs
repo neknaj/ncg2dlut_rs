@@ -129,6 +129,27 @@ impl EventCircuit {
         Ok(values)
     }
 
+    /// Copy the entire board including the held boundary inputs. The wire
+    /// engine has no padded state and returns undefined.
+    #[wasm_bindgen(js_name = paddedSnapshot)]
+    pub fn padded_snapshot(
+        &self,
+        target: Option<js_sys::Uint8Array>,
+    ) -> Result<Option<js_sys::Uint8Array>, String> {
+        let Engine::Cells(sim) = &self.sim else {
+            return Ok(None);
+        };
+        let cells = sim.padded_state();
+        let Some(output) = target else {
+            return Ok(Some(js_sys::Uint8Array::new_from_slice(cells)));
+        };
+        if output.length() as usize != cells.len() {
+            return Err("invalid padded snapshot length".into());
+        }
+        output.copy_from(cells);
+        Ok(Some(output))
+    }
+
     /// Read only when a frame is needed. No padding.
     pub fn snapshot(&self) -> Vec<u8> {
         if let Engine::Cells(sim) = &self.sim {

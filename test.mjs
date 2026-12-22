@@ -9,6 +9,7 @@ test("bounds and input masks", () => {
   assert.throws(() => new EventCircuit(0,1,new BigUint64Array()));
   assert.throws(() => new EventCircuit(2,1,new BigUint64Array(1)));
   const grid = new EventCircuit(1,1,new BigUint64Array([0xfedcba9876543210n]));
+  assert.equal(grid.paddedSnapshot(),undefined);
   assert.throws(() => grid.setInput(3,1,true));
   assert.throws(() => grid.getState(0,1));
   for (const n of [-1, 1.5, NaN, Infinity, 2**32]) assert.throws(() => grid.stepN(n));

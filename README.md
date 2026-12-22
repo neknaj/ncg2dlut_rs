@@ -30,6 +30,8 @@ LUT は外周を含めず行優先で渡す。初期出力は全セル LOW。方
 
 `snapshot()` は全セルの出力を1セル1バイトの `Uint8Array` として行優先で返す。全体の走査を要するため、描画時に呼び出す。連続実行には `stepN` を用いる。途中の値を記録する場合は1 tick ごとに観測する。
 
+開発版の `paddedSnapshot(target?)` は、65,536セルを超える回路で外周の入力を含む盤面のコピーを返す。配列の長さは `(width + 2) * (height + 2)`、セル `(x, y)` の添字は `y * (width + 2) + x` である。同じ長さの `Uint8Array` を指定すると、その配列に書き込んで返す。65,536セル以下の回路では `undefined` を返す。
+
 ### WebAssembly SIMD 版
 
 `npm run build:simd` で `target/simd/` に生成する。通常版と同じ API を備える。npm パッケージには通常版を収録する。

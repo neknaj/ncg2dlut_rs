@@ -56,6 +56,45 @@ test("SIMD rows, partial rows, held inputs and pending updates", () => {
   }
 });
 
+test("a padded snapshot is a transferable copy with four independent input edges", () => {
+  for (const Engine of [Scalar, Simd]) {
+    const w=257, h=256, stride=w+2;
+    const luts=new BigUint64Array(w*h).fill(0xfedcba9876543210n);
+    // Constant HIGH cells cause an initial full scan, then settle.
+    luts.fill(0xffffffffffffffffn,w,w*(h-1));
+    const c=new Engine(w,h,luts);
+    const ghosts=new Uint8Array(stride*(h+2));
+    try {
+      for (let i=0;i<5;i++) {
+        for (const [side,n,pos,bit] of [[1,w,w,4],[2,1,stride+w+1,8],[4,1,(h+1)*stride+1,1],[8,h,h*stride,2]]) {
+          const high=i===0 || !!(i&side);
+          c.setInput(side,n,high);
+          ghosts[pos]=high ? bit : 0;
+        }
+        c.stepN(1);
+        const padded=c.paddedSnapshot();
+        const expected=ghosts.slice(), grid=c.snapshot();
+        for(let y=0;y<h;y++) expected.set(grid.subarray(y*w,(y+1)*w),(y+1)*stride+1);
+        assert.deepEqual(padded,expected);
+        const copy=structuredClone(padded,{transfer:[padded.buffer]});
+        assert.equal(padded.byteLength,0);
+        copy.fill(0);
+        assert.deepEqual(c.paddedSnapshot(),expected);
+        assert.throws(()=>c.paddedSnapshot(padded));
+        assert.throws(()=>c.paddedSnapshot(copy.subarray(1)));
+        assert.equal(c.paddedSnapshot(copy),copy);
+        assert.deepEqual(copy,expected);
+        const surround=new Uint8Array(copy.length+2).fill(255);
+        c.paddedSnapshot(surround.subarray(1,-1));
+        assert.equal(surround[0],255);
+        assert.equal(surround.at(-1),255);
+        assert.deepEqual(surround.subarray(1,-1),expected);
+        if (i===0) assert.equal(c.takeChanges(),undefined);
+      }
+    } finally { c.free(); }
+  }
+});
+
 test("more than 4096 unique groups use the scalar scan", () => {
   compare(256,257,tables(256*257));
 });

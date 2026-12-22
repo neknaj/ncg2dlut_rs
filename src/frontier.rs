@@ -301,6 +301,10 @@ impl Frontier {
         }
     }
 
+    pub fn padded_state(&self) -> &[u8] {
+        &self.state
+    }
+
     pub fn snapshot(&self) -> Vec<u8> {
         let mut cells = Vec::with_capacity(self.luts.len());
         let stride = self.width + 2;
