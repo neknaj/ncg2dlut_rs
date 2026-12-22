@@ -93,10 +93,7 @@ impl EventCircuit {
     #[wasm_bindgen(js_name = stepN)]
     pub fn step_n(&mut self, count: f64) -> Result<(), String> {
         let count = ticks(count)?;
-        for _ in 0..count {
-            self.step();
-        }
-        self.ticks += u64::from(count);
+        self.advance(count, |_| {});
         Ok(())
     }
 
@@ -110,14 +107,19 @@ impl EventCircuit {
         if count > 65_535 || sites.len() > 65_536 / (count as usize).max(1) {
             return Err("at most 65535 ticks and 65536 samples per batch".into());
         }
-        let mut samples = Vec::with_capacity(count as usize * sites.len());
-        for _ in 0..count {
-            self.step();
+        let total = count as usize * sites.len();
+        let mut samples = Vec::with_capacity(total);
+        self.advance(count, |sim| {
             for &[x, y] in sites {
-                samples.push(self.read(u32::from(x), u32::from(y)));
+                samples.push(sim.read(u32::from(x), u32::from(y)));
             }
+        });
+        // A fixed point contributes one row, a verified cycle two.
+        // Copy complete repetitions plus a possible partial final pair.
+        while samples.len() < total {
+            let n = samples.len().min(total - samples.len());
+            samples.extend_from_within(..n);
         }
-        self.ticks += u64::from(count);
         Ok(samples)
     }
 
@@ -212,6 +214,35 @@ fn ticks(count: f64) -> Result<u32, String> {
 }
 
 impl EventCircuit {
+    // Only shorten a batch when its entire input interval is fixed and
+    // the state is already known to repeat at the start of the batch.
+    fn advance(&mut self, count: u32, mut sample: impl FnMut(&Self)) {
+        let rows = if count <= 2 {
+            count
+        } else {
+            match &mut self.sim {
+                Engine::Wires(sim) if sim.settled() => {
+                    sim.advance_idle(count - 1);
+                    1
+                }
+                Engine::Cells(sim) if sim.settled() => 1,
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                Engine::Cells(sim) if sim.repeats_after_two() => 2,
+                _ => count,
+            }
+        };
+        for _ in 0..rows {
+            self.step();
+            sample(self);
+        }
+        if rows == 2 && count % 2 == 1 {
+            // The final phase is the first sampled row. Keep both the
+            // active row summary and the pending change set in sync.
+            self.step();
+        }
+        self.ticks += u64::from(count);
+    }
+
     #[inline]
     fn step(&mut self) {
         match &mut self.sim {

@@ -98,6 +98,47 @@ for (const Engine of [Scalar, Simd]) {
       } finally { a.free(); b.free(); }
     }
   });
+  test("batches resume after idle intervals and keep all in-flight wire pulses", () => {
+    // Around the wheel size boundaries, including long (history-based)
+    // wires. In the second row a gate consumes the delayed wire.
+    for (const w of [1,14,15,16,63,64,65,129]) {
+      const luts=new BigUint64Array(w*2).fill(0x2222222200000000n);
+      luts[2*w-1]=0x00000000ffffffffn;
+      const a=new Engine(w,2,luts), b=new Engine(w,2,luts);
+      const points=Uint16Array.of(1,1,w,1,w,2,1,2);
+      try {
+        for (const [high,n] of [[false,400],[false,93],[true,1],[false,2],
+                                [false,2*w+7],[true,w+2],[true,381],[false,257]]) {
+          for (const g of [a,b]) for (const y of [1,2]) g.setInput(8,y,high);
+          const actual=a.stepSamples(n,points);
+          for (let j=0;j<n;j++) {
+            b.stepN(1);
+            assert.deepEqual(actual.subarray(j*4,j*4+4),b.getStates(points));
+          }
+          assert.equal(a.tick,b.tick);
+          assert.deepEqual(a.snapshot(),b.snapshot());
+        }
+      } finally { a.free(); b.free(); }
+    }
+  });
+  test("quiet frontier keeps pending edits until read and wakes on each input", () => {
+    const w=257,h=256;
+    const luts=new BigUint64Array(w*h);
+    luts[0]=0x2222222200000000n;
+    const a=new Engine(w,h,luts);
+    try {
+      for (const high of [true,false,true]) {
+        a.setInput(8,1,high);
+        a.stepN(1);
+        a.stepN(127);
+        const rows=a.stepSamples(65535,Uint16Array.of(1,1));
+        assert.ok(rows.every(v=>v===(high ? 2 : 0)));
+        assert.deepEqual(a.takeChanges(),Uint32Array.of(high ? 2 : 0));
+        assert.deepEqual(a.takeChanges(),new Uint32Array());
+      }
+      assert.equal(a.tick,3n*(128n+65535n));
+    } finally { a.free(); }
+  });
   test("validate an entire sample batch before advancing", () => {
     const a=new Engine(1,1,new BigUint64Array([15n]));
     try {
@@ -283,6 +324,34 @@ test("two-tick confirmation covers both phases and expires on an input edge", ()
     sim.setInput(8,h,false);
     assert.equal(sim.repeatsAfterTwo(),false);
   } finally { sim.free(); }
+});
+
+test("repeated batches preserve odd tails, absolute time and dirty flags", () => {
+  const w=32,h=17;
+  const g=new Simd(w,h,togglers(w,h));
+  try {
+    g.stepN(8);
+    assert.equal(g.repeatsAfterTwo(),true);
+    let time=8;
+    for (const n of [0,1,2,3,4,63,64,511,512,513,65535]) {
+      const rows=g.stepSamples(n,Uint16Array.of(w,h));
+      assert.equal(rows.length,n);
+      assert.ok(rows.every((v,i)=>v===15*((time+i+1)%2)));
+      time+=n;
+      assert.equal(g.tick,BigInt(time));
+      assert.equal(g.getState(1,1),15*(time%2));
+      assert.equal(g.takeChanges(),undefined);
+      assert.deepEqual(g.takeChanges(),new Uint32Array());
+      g.stepN(n+3);
+      time+=n+3;
+      assert.equal(g.tick,BigInt(time));
+      assert.equal(g.getState(w,h),15*(time%2));
+      assert.ok(g.activeRows().every(v=>v===time%2));
+    }
+    assert.deepEqual(g.stepSamples(47,new Uint16Array()),new Uint8Array());
+    assert.equal(g.tick,BigInt(time+47));
+    assert.equal(g.getState(1,1),15*((time+47)%2));
+  } finally { g.free(); }
 });
 
 test("repeated dense frames preserve every sample and react to input changes", () => {

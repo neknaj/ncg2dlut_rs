@@ -228,6 +228,10 @@ impl Frontier {
         self.state[y * (self.width + 2) + x]
     }
 
+    pub fn settled(&self) -> bool {
+        !self.dense && self.active.words.is_empty()
+    }
+
     #[inline(always)]
     pub fn step(&mut self) {
         let width = self.width;

@@ -33,6 +33,18 @@ impl Events {
             self.sim.tick,
         )
     }
+    // The wheel has strictly more slots than the longest wire delay
+    // plus one. After a full propagation interval with no emission,
+    // every scheduled input has arrived, including on terminal wires.
+    pub(crate) fn settled(&self) -> bool {
+        self.sim.tick - self.wheel.last_emission >= self.wheel.mask as u64
+    }
+
+    pub(crate) fn advance_idle(&mut self, count: u32) {
+        debug_assert!(self.settled());
+        self.sim.tick += u64::from(count);
+    }
+
     pub(crate) fn step(&mut self) -> usize {
         let work = self.wheel.step(self.sim.tick);
         self.sim.tick += 1;
@@ -183,6 +195,7 @@ impl Wheel {
             roots,
             nodes,
             mask,
+            last_emission: 0,
             slots: vec![Slot::default(); size],
             hist: vec![vec![]; arcs.len()],
             arcs,
@@ -192,6 +205,7 @@ impl Wheel {
     }
     #[inline(always)]
     fn emit(&mut self, i: usize, mut delta: u8, time: u64) {
+        self.last_emission = time;
         while delta != 0 {
             let r = 4 * i + delta.trailing_zeros() as usize;
             delta &= delta - 1;
@@ -303,6 +317,7 @@ struct Wheel {
     arcs: Vec<Arc>,
     fan: Vec<(u32, u32)>,
     mask: usize,
+    last_emission: u64,
     slots: Vec<Slot>,
     work: Vec<usize>,
     hist: Vec<Vec<u64>>,
